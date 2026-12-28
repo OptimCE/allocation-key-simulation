@@ -33,6 +33,13 @@ from pathlib import Path
 # imported. core.config.Settings reads ENV at import time to choose .env.<env>,
 # so this assignment must happen before `from main import app` below.
 os.environ.setdefault("ENV", "test")
+# The shared reference/key-rules.json is outside this repository: CI checks out this one
+# alone, so the suite reads its own copy. tests/shared/test_key_rules.py keeps it equal to
+# the monorepo's when that one is there.
+os.environ.setdefault(
+    "KEY_RULES_CONFIG_PATH",
+    str(Path(__file__).resolve().parent / "fixtures" / "key-rules.json"),
+)
 
 import pytest
 import pytest_asyncio

@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 
 from api.simulation.schemas import SimulationTimeseries
+from shared.const import CalculationMethod
 from simulation.compute import run_simulation
 from simulation.inputs import (
     SimulationConsumerInput,
@@ -84,15 +85,22 @@ def _computed_result(seed: int, *, consumers: int = 4, timesteps: int = 96) -> K
                 energy_allocated_percentage=share,
                 consumers=[
                     SimulationConsumerInput(
-                        name=name, energy_allocated_percentage=-1.0 if j % 2 else 1 / consumers
+                        name=name,
+                        energy_allocated_percentage=-1.0 if number == 2 else 1 / consumers,
                     )
-                    for j, name in enumerate(names)
+                    for name in names
                 ],
             )
             for number, share in ((1, 0.6), (2, 0.3), (3, 0.1))
         ],
     )
-    return run_simulation(key, consumption, np.tile(production, (consumers, 1)), names)
+    return run_simulation(
+        key,
+        consumption,
+        np.tile(production, (consumers, 1)),
+        names,
+        method=CalculationMethod.PRORATA_ON_REMAINING,
+    )
 
 
 def _special_result() -> KeySimResult:

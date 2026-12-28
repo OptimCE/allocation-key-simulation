@@ -6,9 +6,11 @@ openpyxl (``requirements/api.txt``). These counts follow what
 ``shared.data_loading`` will see closely enough for that check, and err on the
 high side:
 
-* CSV: the fields of the header line, and one data row per line after it.
+* CSV: the fields of the header line, and one data row per line after it. A
+  first column of dates is no data and is not counted.
 * XLSX: the ``<dimension>`` record of the first worksheet, which Excel,
-  LibreOffice and openpyxl all write. It also spans formatted-but-empty cells.
+  LibreOffice and openpyxl all write. It also spans formatted-but-empty cells,
+  and a first column of dates: the headers are not read.
 
 ``None`` means "could not tell" (no dimension record, not a zip, any other
 extension). The caller then lets the upload through, and the worker, which
@@ -18,11 +20,12 @@ Regexes rather than an XML parser: only a few attributes are needed, every read
 is bounded, and nothing here may expand attacker-controlled XML.
 """
 
-import csv
 import posixpath
 import re
 import zipfile
 from io import BytesIO
+
+from shared import csv_layout
 
 # workbook.xml and its relationships part are a few KB; refuse to inflate more.
 _MAX_INDEX_PART_BYTES = 2 * 1024 * 1024
@@ -37,7 +40,7 @@ _DIMENSION = re.compile(rb"<(?:\w+:)?dimension\b[^>]*?\sref=\"(?:[A-Za-z]+\d+:)?
 
 
 def measure(content: bytes, file_name: str) -> tuple[int, int] | None:
-    """Return ``(columns, data_rows)`` for an upload, or ``None`` when unknown."""
+    """Return ``(data_columns, data_rows)`` for an upload, or ``None`` when unknown."""
     # Same extension rule as shared.data_loading.parse_file.
     extension = file_name.rsplit(".", 1)[-1].lower()
     try:
@@ -53,14 +56,11 @@ def measure(content: bytes, file_name: str) -> tuple[int, int] | None:
 
 
 def _measure_csv(content: bytes) -> tuple[int, int] | None:
-    # pandas skips blank lines, so the header is the first non-empty line.
-    content = content.lstrip(b"\r\n")
-    if not content:
+    layout = csv_layout.read_layout(content)
+    if layout is None:
         return None
-    header = content.split(b"\n", 1)[0].decode("utf-8", errors="replace").rstrip("\r")
-    columns = len(next(csv.reader([header])))
-    lines = content.count(b"\n") + (0 if content.endswith(b"\n") else 1)
-    return columns, lines - 1
+    columns = layout.columns - (1 if layout.dated else 0)
+    return columns, csv_layout.count_lines(content, layout.offset) - 1
 
 
 def _measure_xlsx(content: bytes) -> tuple[int, int] | None:

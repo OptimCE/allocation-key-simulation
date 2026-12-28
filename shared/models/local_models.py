@@ -42,8 +42,14 @@ class SimulationModel(LocalBase):
     file_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Name of the column inside the uploaded file that holds the shared
-    # production profile (the "injection").
+    # production profile (the "injection"). Null when column_mapping says it.
     injection_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Which column of the file is what (shared.column_mapping.ColumnMapping).
+    # Null when the file's headers are the key's participant names. none_as_null:
+    # ck_simulation_source tests it, and JSON's null is not SQL's.
+    column_mapping: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
 
     # CRM only. The sharing operation and the inclusive Brussels-local date
     # range read out of meter_consumption. Plain columns, never FKs -- the CRM
@@ -66,6 +72,15 @@ class SimulationModel(LocalBase):
     # Populated by the worker on failure so the UI can surface the cause
     # without needing to hit logs. Nullable because success rows have none.
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Set beside error_message when the uploaded file is what failed: a
+    # shared.const.FileErrorCode and what its translation names (columns, row).
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_params: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    # Set with the result: a shared.const.CalculationMethod. NULL on a run that has none,
+    # and on those made before the method was recorded (see migration 004).
+    calculation_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     # Object key (inside STORAGE_BUCKET) of the per-timestep time-series JSON
     # the worker writes on success. Null until SUCCESS. The API streams it back

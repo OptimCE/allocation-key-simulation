@@ -5,6 +5,7 @@ from fastapi import APIRouter, Body, Depends, File, Form, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.simulation.column_mapping import read_column_mapping
 from api.simulation.mappers import to_crm_data_preview
 from api.simulation.schemas import (
     CrmDataPreview,
@@ -143,10 +144,32 @@ async def start_simulation(
     name: Annotated[str, Form(description="User-facing label for the simulation.")],
     id_key: Annotated[int, Form(description="CRM allocation key id to stress-test.")],
     injection_name: Annotated[
-        str, Form(description="Injection (production) column name in the file.")
-    ],
+        str | None,
+        Form(
+            description=(
+                "Injection (production) column name in the file. Required without"
+                " `column_mapping`, ignored with it."
+            )
+        ),
+    ] = None,
+    column_mapping: Annotated[
+        str | None,
+        Form(
+            description=(
+                'JSON object: {"consumers": {"<name in the key>": "<file column>"},'
+                ' "injection": ["<file column>", ...]}. Every consumer of the key must be'
+                " mapped; the injection columns are summed row by row. Without it, the file"
+                " must have one column named after each consumer of the key."
+            )
+        ),
+    ] = None,
 ):
-    req = SimulateRequest(name=name, id_key=id_key, injection_name=injection_name)
+    req = SimulateRequest(
+        name=name,
+        id_key=id_key,
+        injection_name=injection_name,
+        column_mapping=read_column_mapping(column_mapping, injection_name),
+    )
     # resolve_internal_community (router dep) has cached the internal CRM id.
     internal_community_id = current_internal_community_id.get()
     if internal_community_id is None:

@@ -54,7 +54,8 @@ Une exécution traverse le système ainsi :
 2. L'API téléverse le fichier vers le stockage objet, écrit une exécution
    `PENDING` et publie un événement `optimce.simulation.run`.
 3. Le worker prend la tâche, associe les colonnes du fichier aux consommateurs
-   de la clé par leur nom, et exécute le solveur (`simulation/compute.py`, une
+   de la clé (par leur nom ou par la correspondance des colonnes envoyée, voir
+   [Format de fichier](#format-de-fichier)), et exécute le solveur (`simulation/compute.py`, une
    fonction pure) en dehors de la boucle d'événements. Chaque cellule de ces
    colonnes et de la colonne d'injection doit contenir un nombre : une cellule
    vide fait échouer l'exécution (`parse_failed`, avec la colonne et sa première
@@ -62,6 +63,30 @@ Une exécution traverse le système ainsi :
 4. Les totaux scalaires sont écrits dans la base locale ; la série par pas de
    temps est téléversée comme objet JSON. L'exécution est marquée `SUCCESS` (ou
    `FAILED`).
+
+### Comment une clé est calculée
+
+À chaque pas de temps, itération par itération :
+
+- Une itération distribue son pourcentage de l'injection totale, plus tout ce que
+  les précédentes ont laissé. Une part égale ou fixe en est une fraction ; `-1`
+  désigne le prorata, une part proportionnelle à la consommation du participant à
+  ce pas de temps.
+- Personne ne reçoit plus que sa consommation. Ce qui n'est pas consommé passe à
+  l'itération suivante, et ce qui reste après la dernière est le surplus.
+- Dès la deuxième itération, le prorata se calcule sur ce que chaque participant
+  doit encore consommer. Un régulateur peut en décider autrement, ou n'avoir
+  aucune règle : le worker lit `calculation` dans le fichier partagé
+  `reference/key-rules.json` (`KEY_RULES_CONFIG_PATH`) et enregistre la méthode
+  avec le résultat (`calculation_method`). Un régulateur absent du fichier garde
+  l'ancienne méthode, sur la consommation initiale.
+- Un participant absent d'une itération n'y reçoit rien.
+- Le taux de partage et le surplus d'une clé portent sur toute l'injection.
+
+Une clé qui distribue plus que ce qui est disponible, ou qui mélange parts fixes et
+prorata dans une itération, n'a pas de résultat valable : elle est refusée avec
+l'erreur 2125. Ce service ne dit pas si une clé est **standard** : crm-backend
+l'évalue.
 
 ## Structure du dépôt
 
@@ -88,7 +113,7 @@ relatifs :
 | `GET` | `/` | Lister les simulations (paginées) avec leur statut |
 | `GET` | `/{id}` | Obtenir une simulation avec son arbre de résultats scalaires |
 | `GET` | `/{id}/timeseries` | Obtenir la série de résultats par pas de temps ; `?max_points=N` pour un graphique (séries propres à chaque itération, échantillonnées) |
-| `POST` | `/` | Démarrer une simulation (`multipart/form-data` : `file`, `name`, `id_key`, `injection_name`) |
+| `POST` | `/` | Démarrer une simulation (`multipart/form-data` : `file`, `name`, `id_key`, `injection_name` ou `column_mapping`) |
 | `DELETE` | `/{id}` | Supprimer une simulation et ses résultats stockés |
 
 Les points d'accès de santé sont servis sous `/health` :
@@ -110,6 +135,100 @@ passerelle [KrakenD](https://www.krakend.io/) et
 en-têtes d'identité (`x-user-id`, `x-community-id`, `x-user-role`,
 `x-user-orgs`). L'accès à la fonctionnalité de simulation est conditionné par un
 abonnement actif à la communauté.
+
+## Format de fichier
+
+`POST /` accepte un CSV (`.csv`) ou un classeur Excel (`.xlsx`, sa première
+feuille) de 50 Mo au plus : une ligne d'en-têtes, puis une ligne par pas de
+temps, de la plus ancienne à la plus récente. Chaque colonne contient l'énergie
+d'une série, en **kWh par pas de temps**.
+
+- **Présentation d'un CSV.** Le séparateur (virgule, point-virgule ou
+  tabulation) et le séparateur décimal (point ou virgule) sont reconnus. Le
+  texte est en UTF-8, avec ou sans BOM, ou à défaut en Windows-1252. Au-dessus
+  des en-têtes, une ligne commençant par `#` est un commentaire si ses autres
+  champs sont vides ; `#id;Alice;Bob` est une ligne d'en-têtes.
+- **Dates.** Une première colonne nommée `timestamp`, `date`, `datetime`,
+  `horodatage`, `date/heure` ou `datum`, ou dont les cellules sont surtout des
+  dates, situe chaque ligne dans le temps. Elle n'est jamais lue comme une
+  donnée, et le service ne s'en sert pas : c'est l'ordre des lignes qui compte.
+- **Valeurs.** Chaque cellule des colonnes utilisées doit contenir un nombre.
+  Une cellule vide ou textuelle fait échouer la simulation ; écrivez `0` là où
+  il n'y a rien.
+- **Nombres ambigus.** `1.234` est lu comme un nombre décimal, comme `1,234`.
+  Mais quand le fichier écrit ses décimales avec l'autre séparateur (`0,5`
+  quelque part), il pourrait aussi bien valoir 1234 : il est refusé
+  (`FILE_NON_NUMERIC_VALUE`) plutôt que deviné.
+
+Le rôle de chaque colonne s'indique de l'une des deux façons suivantes.
+
+### Par le nom des colonnes
+
+Le fichier a une colonne nommée exactement comme chaque participant de la clé,
+et `injection_name` désigne l'unique colonne contenant la production partagée.
+Les autres colonnes sont ignorées.
+
+```text
+Date;Alice;Bob;Production
+01/03/2025 00:00;0,125;0;1,5
+01/03/2025 00:15;0,130;0,040;1,2
+```
+
+### Avec une correspondance des colonnes
+
+`column_mapping`, un texte JSON, l'indique à la place, quels que soient les
+en-têtes. `injection_name` est alors inutile, et ignoré.
+
+```json
+{
+  "consumers": {
+    "Alice": "consumption:541448200000000001",
+    "Bob": "consumption:541448200000000002"
+  },
+  "injection": ["injection:541448200000000003"]
+}
+```
+
+- `consumers` : la colonne du fichier de chaque participant, par son nom dans la
+  clé. Chaque participant de la clé doit y figurer (erreur 2123 sinon).
+- `injection` : une ou plusieurs colonnes, additionnées ligne par ligne pour
+  former la production partagée.
+- Une colonne ne peut servir qu'une seule fois (erreur 2122).
+
+### Le fichier canonique
+
+Le CRM convertit les fichiers des gestionnaires de réseau (RESA, ORES) et les
+tableaux génériques en un seul format, avec `POST
+/sharing_operations/consumptions/normalize`. Il est lu tel quel, avec une
+correspondance des colonnes :
+
+```text
+#optimce-consumption-v1;format=ores;restored_cells=0
+timestamp,consumption:541448200000000001,consumption:541448200000000002,injection:541448200000000003
+2025-03-01T00:00:00Z,0.125,0.000,1.5
+2025-03-01T00:15:00Z,0.130,0.040,1.2
+```
+
+Une ligne `#`, les en-têtes, puis une ligne par quart d'heure. `timestamp` est
+le début du quart d'heure, en UTC ; il est vide quand la source n'avait pas de
+dates. Les colonnes sont `consumption:<EAN>` (ce qu'un compteur prélève),
+`injection:<EAN>` (ce qu'il injecte) et `series:<libellé>` (une colonne d'un
+tableau générique).
+
+### Quand le fichier est inutilisable
+
+La simulation se termine en `FAILED`. `GET /{id}` donne alors `error_code` et
+`error_params`, que l'application web traduit, à côté du message technique
+`error_message` :
+
+| `error_code` | Signification | `error_params` |
+|---|---|---|
+| `FILE_UNSUPPORTED_FORMAT` | Ni `.csv` ni `.xlsx` ; un ancien `.xls` non plus |  |
+| `FILE_EMPTY` | Pas d'en-têtes, ou aucune ligne en dessous |  |
+| `FILE_INJECTION_COLUMN_NOT_FOUND` | Une colonne de production n'est pas dans le fichier | `columns` |
+| `FILE_CONSUMER_COLUMNS_MISSING` | Un participant n'a pas de colonne dans le fichier, ou (`consumers`) dans la correspondance, si la clé a changé après la demande | `columns`, `consumers` |
+| `FILE_NON_NUMERIC_VALUE` | Une cellule est vide ou n'est pas un nombre | `column`, `row` (1 = première ligne de données) |
+| `FILE_UNREADABLE` | Tout autre cas, un classeur endommagé par exemple |  |
 
 ## Démarrage
 
@@ -164,6 +283,8 @@ chaque variable. Les principaux groupes sont :
 - **Base de données CRM** (`CRM_DATABASE_URL`, réglages de pool `CRM_DB_*`)
 - **Base de données locale** (`LOCAL_DATABASE_URL`, réglages de pool `LOCAL_DB_*`)
 - **Messagerie** (`NATS_URL`)
+- **Règles des clés** (`KEY_RULES_CONFIG_PATH`, le fichier partagé
+  `reference/key-rules.json` ; requis par le worker en conteneur)
 - **Stockage objet** (`STORAGE_ENDPOINT`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`,
   `STORAGE_SECRET_KEY`, `STORAGE_REGION`)
 - **CORS** (`ALLOW_ORIGIN`)

@@ -1,7 +1,9 @@
 import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field
 
+from shared.column_mapping import ColumnMapping
 from shared.const import SimulationStatus
 
 
@@ -55,6 +57,30 @@ class SimulationDetail(Simulation):
     """Full view of a simulation: scalar result tree + time-series availability."""
 
     error_message: str | None = Field(default=None, description="Failure cause, if FAILED.")
+    error_code: str | None = Field(
+        default=None,
+        description=(
+            "Why the uploaded file could not be used: FILE_UNSUPPORTED_FORMAT, FILE_EMPTY,"
+            " FILE_INJECTION_COLUMN_NOT_FOUND, FILE_CONSUMER_COLUMNS_MISSING,"
+            " FILE_NON_NUMERIC_VALUE or FILE_UNREADABLE. Null for any other failure."
+        ),
+    )
+    error_params: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "What `error_code` is about: `columns` (names of the missing file columns) and"
+            " `consumers` (participants the column mapping leaves out, the key having changed"
+            " since), or `column` and `row` (1-based data row, header excluded)."
+        ),
+    )
+    column_mapping: ColumnMapping | None = Field(
+        default=None, description="The column mapping the simulation was started with, if any."
+    )
+    outdated_calculation: bool = Field(
+        default=False,
+        description="The result comes from the former calculation method, and running the "
+        "simulation again would give other figures.",
+    )
     has_timeseries: bool = Field(
         default=False,
         description="Whether per-timestep series are available via GET /{id}/timeseries.",
@@ -116,8 +142,12 @@ class SimulateRequest(BaseModel):
 
     name: str = Field(..., description="User-facing label for the simulation.")
     id_key: int = Field(..., description="CRM allocation key id to stress-test.")
-    injection_name: str = Field(
-        ..., description="Name of the injection (production) column in the source file."
+    injection_name: str | None = Field(
+        default=None,
+        description="Name of the injection (production) column, when there is no column mapping.",
+    )
+    column_mapping: ColumnMapping | None = Field(
+        default=None, description="Which column of the source file is what."
     )
 
 

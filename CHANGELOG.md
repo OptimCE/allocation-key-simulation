@@ -10,6 +10,35 @@ and this project adheres to
 
 ### Added
 
+- `GET /{id}` says when a result comes from the former calculation and a new run would
+  give other figures (`outdated_calculation`, see Changed). Results already stored are
+  not touched.
+- The worker reads `calculation` in the shared `reference/key-rules.json`
+  (`KEY_RULES_CONFIG_PATH`), per regulator, and refuses to start without the file. It
+  stores the method with each result (`calculation_method`; none means the former one).
+  Run `scripts/sql/migrations/004_calculation_method.sql` before deploying.
+- `POST /` and `POST /from-crm` refuse with error 2125 a key that has no meaningful
+  result: one that hands out more than 100 %, has a negative share, or mixes fixed shares
+  and pro rata in one iteration. Such a key used to share more energy than was produced.
+- `POST /` accepts a `column_mapping`: which column of the file each participant
+  is, and which columns are the production, summed row by row. The file's headers
+  no longer have to be the participants' names, so the files of RESA and ORES can
+  be used, through the canonical CSV the CRM makes of them. Every participant of the
+  key must be mapped.
+  `injection_name` is then optional and ignored; without a mapping nothing
+  changes. Refusals are errors 2121 to 2124, before the file is stored. `GET /{id}`
+  returns the mapping.
+  Run `scripts/sql/migrations/003_column_mapping.sql` before deploying.
+- A simulation whose file cannot be used carries a code the web app can translate,
+  `error_code` and `error_params`, beside the technical `error_message`:
+  `FILE_UNSUPPORTED_FORMAT`, `FILE_EMPTY`, `FILE_INJECTION_COLUMN_NOT_FOUND`,
+  `FILE_CONSUMER_COLUMNS_MISSING`, `FILE_NON_NUMERIC_VALUE`, `FILE_UNREADABLE`.
+- Uploaded CSV files may use semicolons or tabs, decimal commas, a UTF-8 BOM or
+  the Windows-1252 code page, and start with `#` comment lines. A line whose other
+  fields are filled is no comment but the header (`#id;A;P`).
+- `1.234` is refused in a file that writes `0,5` elsewhere, and `1,234` in one that
+  writes `0.5`: it could be a thousand times more (`FILE_NON_NUMERIC_VALUE`).
+- README: the file format, in full.
 - `GET /{id}/timeseries?max_points=N` (1 to 10,000) answers each iteration's own
   series, every `stride`-th timestep so that each has at most N values (new
   `stride` field, 1 otherwise), without the per-consumer series. It reads the
@@ -19,6 +48,15 @@ and this project adheres to
 
 ### Changed
 
+- **Pro rata at iterations 2 and 3 is based on the remaining consumption**, as in the
+  CWaPE's list of standard keys (CD-23d27-CWaPE-0928, § 4.2), and no longer on the initial
+  one. Its worked example, equal shares then pro rata, now gives 930 kWh shared out of
+  1,000, where the simulation gave 912.8. The document's four examples are tests.
+- **A key's surplus and sharing rate cover the whole injection.** They ignored what the
+  first iteration did not hand out: the rate could exceed 100 %. What a total below 100 %
+  leaves now goes to the next iteration, then to the surplus, instead of being lost.
+- A participant absent from an iteration receives nothing there, instead of failing the
+  run.
 - `GET /{id}/timeseries` streams the stored object instead of parsing it into
   the response model and serialising it again: about 20 MB of API memory
   whatever its size, where it took about 470 bytes per cell (2.4 GB and 26 s at
@@ -37,6 +75,10 @@ and this project adheres to
 
 ### Fixed
 
+- A first column of dates is never read as data, and no longer counts in the size
+  of the upload. It is known by its name (`timestamp`, `date`, `datetime`,
+  `horodatage`, `date/heure`, `datum`) or because most of its cells are dates.
+- A file with no data row fails with `FILE_EMPTY` instead of being simulated.
 - An uploaded file with an empty cell in a consumer or the injection column made
   every total of the run NaN (pandas reads an empty cell as NaN; `inf` and `nan`
   cells did the same). The run still ended `SUCCESS`, and `GET /{id}` and

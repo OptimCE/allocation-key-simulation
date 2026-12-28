@@ -30,7 +30,12 @@
       "KEY_CONSUMERS_NOT_MATCHED": "Certains participants de la clé ne correspondent à aucun compteur (EAN) sur cette période (code: 2117)",
       "GET_CRM_PREVIEW": "Impossible de vérifier les données de comptage (code: 2118)",
       "SIMULATION_TOO_LARGE": "Trop de données pour une seule simulation (participants × pas de temps × itérations), veuillez raccourcir la période ou simuler une clé avec moins de participants ou d'itérations (code: 2119)",
-      "TIMESERIES_TOO_LARGE": "Les séries temporelles de cette simulation sont trop volumineuses pour être envoyées en entier (code: 2120)"
+      "TIMESERIES_TOO_LARGE": "Les séries temporelles de cette simulation sont trop volumineuses pour être envoyées en entier (code: 2120)",
+      "INVALID_COLUMN_MAPPING": "La correspondance des colonnes n'est pas valide (code: 2121)",
+      "COLUMN_MAPPED_TWICE": "Une colonne du fichier ne peut servir qu'une seule fois. Utilisée plusieurs fois : {columns} (code: 2122)",
+      "KEY_CONSUMERS_NOT_MAPPED": "Certains participants de la clé n'ont pas de colonne : {consumers} (code: 2123)",
+      "INJECTION_NAME_REQUIRED": "Indiquez la colonne d'injection, ou faites correspondre les colonnes du fichier (code: 2124)",
+      "KEY_NOT_COMPUTABLE": "Cette clé ne peut pas être simulée : elle attribue plus d'énergie qu'il n'y en a, ou une part négative. Corrigez-la d'abord (code: 2125)"
     }
   }
 }

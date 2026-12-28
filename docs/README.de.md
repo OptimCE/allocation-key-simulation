@@ -56,7 +56,8 @@ Ein Lauf durchläuft das System wie folgt:
 2. Die API lädt die Datei in den Objektspeicher hoch, schreibt einen
    `PENDING`-Lauf und veröffentlicht ein `optimce.simulation.run`-Ereignis.
 3. Der Worker übernimmt den Auftrag, ordnet die Spalten der Datei den
-   Verbrauchern des Schlüssels über den Namen zu und führt den Solver
+   Verbrauchern des Schlüssels zu (über den Namen oder die mitgesendete
+   Spaltenzuordnung, siehe [Dateiformat](#dateiformat)) und führt den Solver
    (`simulation/compute.py`, eine reine Funktion) außerhalb der Event-Loop aus.
    Jede Zelle dieser Spalten und der Einspeisungsspalte muss eine Zahl enthalten:
    eine leere Zelle lässt den Lauf scheitern (`parse_failed`, mit der Spalte und
@@ -64,6 +65,31 @@ Ein Lauf durchläuft das System wie folgt:
 4. Die skalaren Summen werden in die lokale Datenbank geschrieben; die Zeitreihe
    pro Zeitschritt wird als JSON-Objekt hochgeladen. Der Lauf wird als `SUCCESS`
    (oder `FAILED`) markiert.
+
+### Wie ein Schlüssel berechnet wird
+
+Für jeden Zeitschritt, Iteration für Iteration:
+
+- Eine Iteration verteilt ihren Prozentsatz der gesamten Einspeisung und dazu
+  alles, was die vorherigen übrig gelassen haben. Ein gleicher oder fester Anteil
+  ist ein Bruchteil davon; `-1` steht für anteilig, also im Verhältnis zum
+  Verbrauch des Teilnehmers in diesem Zeitschritt.
+- Niemand erhält mehr, als er verbraucht. Was nicht verbraucht wird, geht an die
+  nächste Iteration, und was nach der letzten bleibt, ist der Überschuss.
+- Ab der zweiten Iteration richtet sich die anteilige Verteilung nach dem, was
+  jeder Teilnehmer noch zu verbrauchen hat. Ein Regulator kann anders entscheiden
+  oder keine Regeln haben: Der Worker liest `calculation` in der gemeinsamen Datei
+  `reference/key-rules.json` (`KEY_RULES_CONFIG_PATH`) und speichert die Methode
+  mit dem Ergebnis (`calculation_method`). Ein Regulator ohne Eintrag behält die
+  frühere Methode, auf Grundlage des anfänglichen Verbrauchs.
+- Ein Teilnehmer, der in einer Iteration fehlt, erhält dort nichts.
+- Die Teilungsquote und der Überschuss eines Schlüssels beziehen sich auf die
+  gesamte Einspeisung.
+
+Ein Schlüssel, der mehr verteilt, als vorhanden ist, oder in einer Iteration feste
+Anteile und anteilige Verteilung mischt, hat kein sinnvolles Ergebnis: Er wird mit
+Fehler 2125 abgelehnt. Ob ein Schlüssel ein **Standardschlüssel** ist, sagt nicht
+dieser Dienst: crm-backend bewertet das.
 
 ## Projektstruktur
 
@@ -90,7 +116,7 @@ sind daher relativ:
 | `GET` | `/` | Simulationen (paginiert) mit ihrem Status auflisten |
 | `GET` | `/{id}` | Eine Simulation mit ihrem skalaren Ergebnisbaum abrufen |
 | `GET` | `/{id}/timeseries` | Die Ergebnis-Zeitreihe pro Zeitschritt abrufen; `?max_points=N` für ein Diagramm (die eigenen Reihen jeder Iteration, ausgedünnt) |
-| `POST` | `/` | Eine Simulation starten (`multipart/form-data`: `file`, `name`, `id_key`, `injection_name`) |
+| `POST` | `/` | Eine Simulation starten (`multipart/form-data`: `file`, `name`, `id_key`, `injection_name` oder `column_mapping`) |
 | `DELETE` | `/{id}` | Eine Simulation und ihre gespeicherten Ergebnisse löschen |
 
 Health-Endpunkte werden unter `/health` bereitgestellt:
@@ -111,6 +137,100 @@ authentifizieren ein [KrakenD](https://www.krakend.io/)-Gateway und
 [Keycloak](https://www.keycloak.org/) die Anfrage und fügen Identitäts-Header
 (`x-user-id`, `x-community-id`, `x-user-role`, `x-user-orgs`) hinzu. Der Zugriff
 auf die Simulationsfunktion ist an ein aktives Gemeinschaftsabonnement gebunden.
+
+## Dateiformat
+
+`POST /` nimmt eine CSV-Datei (`.csv`) oder eine Excel-Arbeitsmappe (`.xlsx`,
+deren erstes Blatt) von höchstens 50 MB entgegen: eine Kopfzeile, dann eine
+Zeile pro Zeitschritt, die älteste zuerst. Jede Spalte enthält die Energie einer
+Reihe in **kWh pro Zeitschritt**.
+
+- **Aufbau einer CSV-Datei.** Das Trennzeichen (Komma, Semikolon oder Tabulator)
+  und das Dezimalzeichen (Punkt oder Komma) werden erkannt. Der Text ist UTF-8,
+  mit oder ohne BOM, andernfalls Windows-1252. Über der Kopfzeile ist eine
+  Zeile, die mit `#` beginnt, ein Kommentar, wenn ihre übrigen Felder leer sind;
+  `#id;Alice;Bob` ist eine Kopfzeile.
+- **Datumsangaben.** Eine erste Spalte mit dem Namen `timestamp`, `date`,
+  `datetime`, `horodatage`, `date/heure` oder `datum` oder deren Zellen
+  überwiegend Datumsangaben sind, gibt den Zeitpunkt jeder Zeile an. Sie wird
+  nie als Messwert gelesen, und der Dienst verwendet sie nicht: Es zählt die
+  Reihenfolge der Zeilen.
+- **Werte.** Jede Zelle der verwendeten Spalten muss eine Zahl enthalten. Eine
+  leere Zelle oder Text lässt die Simulation scheitern; schreiben Sie `0`, wo
+  nichts ist.
+- **Mehrdeutige Zahlen.** `1.234` wird wie `1,234` als Dezimalzahl gelesen.
+  Schreibt die Datei ihre Dezimalstellen aber mit dem anderen Trennzeichen
+  (irgendwo `0,5`), könnte ebenso 1234 gemeint sein: Die Zahl wird abgelehnt
+  (`FILE_NON_NUMERIC_VALUE`), nicht erraten.
+
+Welche Spalte was enthält, wird auf eine von zwei Arten angegeben.
+
+### Über die Spaltennamen
+
+Die Datei enthält für jeden Teilnehmer des Schlüssels eine Spalte mit genau
+seinem Namen, und `injection_name` nennt die eine Spalte mit der geteilten
+Erzeugung. Andere Spalten werden ignoriert.
+
+```text
+Date;Alice;Bob;Production
+01/03/2025 00:00;0,125;0;1,5
+01/03/2025 00:15;0,130;0,040;1,2
+```
+
+### Mit einer Spaltenzuordnung
+
+Stattdessen gibt `column_mapping`, ein JSON-Text, es an, unabhängig von den
+Überschriften. `injection_name` ist dann nicht nötig und wird ignoriert.
+
+```json
+{
+  "consumers": {
+    "Alice": "consumption:541448200000000001",
+    "Bob": "consumption:541448200000000002"
+  },
+  "injection": ["injection:541448200000000003"]
+}
+```
+
+- `consumers`: die Spalte der Datei für jeden Teilnehmer, nach seinem Namen im
+  Schlüssel. Jeder Teilnehmer des Schlüssels muss vorkommen (sonst Fehler 2123).
+- `injection`: eine oder mehrere Spalten, die zeilenweise zur geteilten
+  Erzeugung summiert werden.
+- Eine Spalte kann nur einmal verwendet werden (Fehler 2122).
+
+### Die kanonische Datei
+
+Das CRM wandelt die Dateien der Netzbetreiber (RESA, ORES) und allgemeine
+Tabellen mit `POST /sharing_operations/consumptions/normalize` in ein einziges
+Format um. Es wird unverändert gelesen, mit einer Spaltenzuordnung:
+
+```text
+#optimce-consumption-v1;format=ores;restored_cells=0
+timestamp,consumption:541448200000000001,consumption:541448200000000002,injection:541448200000000003
+2025-03-01T00:00:00Z,0.125,0.000,1.5
+2025-03-01T00:15:00Z,0.130,0.040,1.2
+```
+
+Eine `#`-Zeile, die Kopfzeile, dann eine Zeile pro Viertelstunde. `timestamp`
+ist der Beginn der Viertelstunde in UTC; er ist leer, wenn die Quelle keine
+Datumsangaben hatte. Die Spalten sind `consumption:<EAN>` (was ein Zähler
+bezieht), `injection:<EAN>` (was er einspeist) und `series:<Bezeichnung>` (eine
+Spalte einer allgemeinen Tabelle).
+
+### Wenn die Datei nicht verwendbar ist
+
+Die Simulation endet mit `FAILED`. `GET /{id}` enthält dann `error_code` und
+`error_params`, die die Web-App übersetzt, neben der technischen
+`error_message`:
+
+| `error_code` | Bedeutung | `error_params` |
+|---|---|---|
+| `FILE_UNSUPPORTED_FORMAT` | Weder `.csv` noch `.xlsx`; auch kein altes `.xls` |  |
+| `FILE_EMPTY` | Keine Kopfzeile oder keine Zeile darunter |  |
+| `FILE_INJECTION_COLUMN_NOT_FOUND` | Eine Erzeugungsspalte fehlt in der Datei | `columns` |
+| `FILE_CONSUMER_COLUMNS_MISSING` | Ein Teilnehmer hat keine Spalte in der Datei oder (`consumers`) in der Zuordnung, wenn sich der Schlüssel nach der Anfrage geändert hat | `columns`, `consumers` |
+| `FILE_NON_NUMERIC_VALUE` | Eine Zelle ist leer oder keine Zahl | `column`, `row` (1 = erste Datenzeile) |
+| `FILE_UNREADABLE` | Alles andere, zum Beispiel eine beschädigte Arbeitsmappe |  |
 
 ## Erste Schritte
 
@@ -165,6 +285,8 @@ Variable. Die wichtigsten Gruppen sind:
 - **CRM-Datenbank** (`CRM_DATABASE_URL`, `CRM_DB_*`-Pool-Einstellungen)
 - **Lokale Datenbank** (`LOCAL_DATABASE_URL`, `LOCAL_DB_*`-Pool-Einstellungen)
 - **Messaging** (`NATS_URL`)
+- **Schlüsselregeln** (`KEY_RULES_CONFIG_PATH`, die gemeinsame Datei
+  `reference/key-rules.json`; im Container für den Worker erforderlich)
 - **Objektspeicher** (`STORAGE_ENDPOINT`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`,
   `STORAGE_SECRET_KEY`, `STORAGE_REGION`)
 - **CORS** (`ALLOW_ORIGIN`)

@@ -30,7 +30,12 @@
       "KEY_CONSUMERS_NOT_MATCHED": "Sommige deelnemers van de sleutel komen met geen enkele meter (EAN) in deze periode overeen (code: 2117)",
       "GET_CRM_PREVIEW": "De meetgegevens konden niet worden gecontroleerd (code: 2118)",
       "SIMULATION_TOO_LARGE": "Te veel gegevens voor één simulatie (deelnemers × tijdstappen × iteraties), kies een kortere periode of simuleer een sleutel met minder deelnemers of iteraties (code: 2119)",
-      "TIMESERIES_TOO_LARGE": "De tijdreeksen van deze simulatie zijn te groot om volledig te worden verzonden (code: 2120)"
+      "TIMESERIES_TOO_LARGE": "De tijdreeksen van deze simulatie zijn te groot om volledig te worden verzonden (code: 2120)",
+      "INVALID_COLUMN_MAPPING": "De kolomkoppeling is niet geldig (code: 2121)",
+      "COLUMN_MAPPED_TWICE": "Een kolom van het bestand kan maar één keer gebruikt worden. Meermaals gebruikt: {columns} (code: 2122)",
+      "KEY_CONSUMERS_NOT_MAPPED": "Sommige deelnemers van de sleutel hebben geen kolom: {consumers} (code: 2123)",
+      "INJECTION_NAME_REQUIRED": "Geef de injectiekolom op of koppel de kolommen van het bestand (code: 2124)",
+      "KEY_NOT_COMPUTABLE": "Deze sleutel kan niet worden gesimuleerd: hij verdeelt meer energie dan er is, of een negatief aandeel. Verbeter hem eerst (code: 2125)"
     }
   }
 }

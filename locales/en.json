@@ -30,7 +30,12 @@
       "KEY_CONSUMERS_NOT_MATCHED": "Some of the key's participants match no meter (EAN) over this period (code: 2117)",
       "GET_CRM_PREVIEW": "The metering data could not be checked (code: 2118)",
       "SIMULATION_TOO_LARGE": "Too much data for a single simulation (participants × timesteps × iterations), please shorten the period or simulate a key with fewer participants or iterations (code: 2119)",
-      "TIMESERIES_TOO_LARGE": "The time series of this simulation are too large to be sent in full (code: 2120)"
+      "TIMESERIES_TOO_LARGE": "The time series of this simulation are too large to be sent in full (code: 2120)",
+      "INVALID_COLUMN_MAPPING": "The column mapping is not valid (code: 2121)",
+      "COLUMN_MAPPED_TWICE": "A file column can only be used once. Used several times: {columns} (code: 2122)",
+      "KEY_CONSUMERS_NOT_MAPPED": "Some of the key's participants have no column: {consumers} (code: 2123)",
+      "INJECTION_NAME_REQUIRED": "Name the injection column, or map the columns of the file (code: 2124)",
+      "KEY_NOT_COMPUTABLE": "This key cannot be simulated: it hands out more energy than there is, or a negative share. Correct it first (code: 2125)"
     }
   }
 }

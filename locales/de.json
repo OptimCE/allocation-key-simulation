@@ -30,7 +30,12 @@
       "KEY_CONSUMERS_NOT_MATCHED": "Einige Teilnehmer des Schlüssels stimmen mit keinem Zähler (EAN) in diesem Zeitraum überein (Code: 2117)",
       "GET_CRM_PREVIEW": "Die Messdaten konnten nicht geprüft werden (Code: 2118)",
       "SIMULATION_TOO_LARGE": "Zu viele Daten für eine einzelne Simulation (Teilnehmer × Zeitschritte × Iterationen), bitte kürzen Sie den Zeitraum oder simulieren Sie einen Schlüssel mit weniger Teilnehmern oder Iterationen (Code: 2119)",
-      "TIMESERIES_TOO_LARGE": "Die Zeitreihen dieser Simulation sind zu groß, um vollständig gesendet zu werden (Code: 2120)"
+      "TIMESERIES_TOO_LARGE": "Die Zeitreihen dieser Simulation sind zu groß, um vollständig gesendet zu werden (Code: 2120)",
+      "INVALID_COLUMN_MAPPING": "Die Spaltenzuordnung ist ungültig (Code: 2121)",
+      "COLUMN_MAPPED_TWICE": "Eine Spalte der Datei kann nur einmal verwendet werden. Mehrfach verwendet: {columns} (Code: 2122)",
+      "KEY_CONSUMERS_NOT_MAPPED": "Einige Teilnehmer des Schlüssels haben keine Spalte: {consumers} (Code: 2123)",
+      "INJECTION_NAME_REQUIRED": "Geben Sie die Einspeisungsspalte an oder ordnen Sie die Spalten der Datei zu (Code: 2124)",
+      "KEY_NOT_COMPUTABLE": "Dieser Schlüssel kann nicht simuliert werden: Er teilt mehr Energie zu, als vorhanden ist, oder einen negativen Anteil. Korrigieren Sie ihn zuerst (code: 2125)"
     }
   }
 }

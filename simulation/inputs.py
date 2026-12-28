@@ -13,6 +13,13 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+# ``energy_allocated_percentage`` of a participant who shares pro rata.
+PRORATA_SHARE = -1.0
+
+
+class SimulationInputError(ValueError):
+    """Simulation inputs that cannot be computed (a deterministic failure)."""
+
 
 class SimulationConsumerInput(BaseModel):
     name: str

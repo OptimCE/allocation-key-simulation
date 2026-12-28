@@ -30,6 +30,7 @@ from core.logging import configure_logging
 from core.queue.init import close_nats, get_jetstream, init_nats
 from core.realtime import log_realtime_state
 from core.tracing import setup_tracer_provider
+from shared import key_rules
 from shared.const import SIMULATION_STREAM
 from worker import dispatcher, timeseries
 
@@ -252,6 +253,8 @@ async def main() -> None:
     # see core/realtime/bus.py. Must come after configure_logging().
     log_realtime_state("simulation-key-worker")
     setup_tracer_provider()
+    # Without the rules file no run can be computed: stop here, not at the first one.
+    key_rules.load()
 
     # Before any solve: a process killed between its solve and the upload left
     # its time-series file, and a restarted container keeps /tmp.

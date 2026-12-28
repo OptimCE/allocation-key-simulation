@@ -24,17 +24,20 @@ class ErrorException(Exception):  # noqa: N818  # public exception class; renami
 
     Attributes:
         error (Error): The Error object containing the code and message.
+        params (dict[str, str] | None): What the message names, as ``{placeholder}``.
     """
 
-    def __init__(self, error: Error, status_code: int = 400):
+    def __init__(self, error: Error, status_code: int = 400, params: dict[str, str] | None = None):
         """
         Initialize an ErrorException with an Error object.
 
         Args:
             error (Error): The Error object to wrap in this exception.
+            params (dict[str, str] | None): Values of the placeholders of its message.
         """
         self.error = error
         self.status_code = status_code
+        self.params = params
 
     def __str__(self):
         """

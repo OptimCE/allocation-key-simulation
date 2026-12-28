@@ -51,12 +51,36 @@ A run flows through the system like this:
 2. The API uploads the file to object storage, writes a `PENDING` run, and
    publishes a `optimce.simulation.run` event.
 3. The worker claims the job, matches the file's columns to the key's consumers
-   by name, and runs the solver (`simulation/compute.py`, a pure function) off
-   the event loop. Every cell of those columns and of the injection column must
+   (by name or by the request's column mapping, see [File format](#file-format)),
+   and runs the solver (`simulation/compute.py`, a pure function) off the event
+   loop. Every cell of those columns and of the injection column must
    hold a number: an empty one fails the run (`parse_failed`, naming the column
    and its first such data row).
 4. Scalar totals are written to the local database; the per-timestep series is
    uploaded as a JSON object. The run is marked `SUCCESS` (or `FAILED`).
+
+### How a key is computed
+
+At each timestep, iteration by iteration:
+
+- An iteration hands out its percentage of the whole injection, plus everything
+  the previous ones left. An equal or a fixed share is a fraction of that;
+  `-1` marks pro rata, a share proportional to the participant's consumption at
+  that timestep.
+- Nobody receives more than they consume. What is not consumed goes to the next
+  iteration, and what is left after the last one is the surplus.
+- From the second iteration on, pro rata is based on what each participant still
+  has to consume. A regulator may say otherwise, or have no rules: the worker
+  reads `calculation` in the shared `reference/key-rules.json`
+  (`KEY_RULES_CONFIG_PATH`) and stores the method with the result
+  (`calculation_method`). A regulator without an entry keeps the former method,
+  based on the initial consumption.
+- A participant absent from an iteration receives nothing there.
+- The sharing rate and the surplus of a key cover the whole injection.
+
+A key that hands out more than there is, or mixes fixed shares and pro rata in one
+iteration, has no meaningful result: it is refused with error 2125. Whether a key
+is **standard** is not this service's business: crm-backend evaluates it.
 
 ## Repository Structure
 
@@ -82,7 +106,7 @@ All endpoints require authentication and an active community subscription (see
 | `GET` | `/` | List simulations (paginated) with their status |
 | `GET` | `/{id}` | Get one simulation with its scalar result tree |
 | `GET` | `/{id}/timeseries` | Get the per-timestep result series; `?max_points=N` for a chart (each iteration's own series, sampled) |
-| `POST` | `/` | Start a simulation (`multipart/form-data`: `file`, `name`, `id_key`, `injection_name`) |
+| `POST` | `/` | Start a simulation (`multipart/form-data`: `file`, `name`, `id_key`, `injection_name` or `column_mapping`) |
 | `DELETE` | `/{id}` | Delete a simulation and its stored results |
 
 Health endpoints are served under `/health`:
@@ -103,6 +127,95 @@ The service performs no login of its own. In the OptimCE platform a
 authenticate the request and inject identity headers (`x-user-id`,
 `x-community-id`, `x-user-role`, `x-user-orgs`). Access to the simulation
 feature is gated by an active community subscription.
+
+## File format
+
+`POST /` takes a CSV (`.csv`) or an Excel workbook (`.xlsx`, its first sheet) of
+at most 50 MB: one header row, then one row per timestep, oldest first. Each
+column holds the energy of one series, in **kWh per timestep**.
+
+- **Layout of a CSV.** The delimiter (comma, semicolon or tab) and the decimal
+  separator (point or comma) are recognised. The text is UTF-8, with or without
+  a BOM, or else Windows-1252. Above the header, a line starting with `#` is a
+  comment when it has nothing in its other fields; `#id;Alice;Bob` is a header.
+- **Dates.** A first column named `timestamp`, `date`, `datetime`, `horodatage`,
+  `date/heure` or `datum`, or whose cells are mostly dates, says when each row
+  is. It is never read as data, and the service does not use it: the order of
+  the rows is what counts.
+- **Values.** Every cell of the columns that are used must hold a number. An
+  empty or textual one fails the simulation; write `0` where there is nothing.
+- **Ambiguous numbers.** `1.234` is read as a decimal number, like `1,234`. But
+  when the file writes its decimals with the other separator (`0,5` somewhere),
+  it could as well be 1234: it is refused (`FILE_NON_NUMERIC_VALUE`) rather than
+  guessed.
+
+Which column is what is said in one of two ways.
+
+### By column name
+
+The file has one column named exactly after each participant of the key, and
+`injection_name` names the one column holding the shared production. Other
+columns are ignored.
+
+```text
+Date;Alice;Bob;Production
+01/03/2025 00:00;0,125;0;1,5
+01/03/2025 00:15;0,130;0,040;1,2
+```
+
+### With a column mapping
+
+`column_mapping`, a JSON text, says it instead, whatever the headers are.
+`injection_name` is then not needed, and ignored.
+
+```json
+{
+  "consumers": {
+    "Alice": "consumption:541448200000000001",
+    "Bob": "consumption:541448200000000002"
+  },
+  "injection": ["injection:541448200000000003"]
+}
+```
+
+- `consumers`: the file column of each participant, by its name in the key.
+  Every participant of the key must be there (error 2123 otherwise).
+- `injection`: one or more columns, summed row by row into the shared
+  production.
+- A column can be used once only (error 2122).
+
+### The canonical file
+
+The CRM turns the files of the network operators (RESA, ORES) and generic tables
+into one format, with `POST /sharing_operations/consumptions/normalize`. It is
+read as it is, with a column mapping:
+
+```text
+#optimce-consumption-v1;format=ores;restored_cells=0
+timestamp,consumption:541448200000000001,consumption:541448200000000002,injection:541448200000000003
+2025-03-01T00:00:00Z,0.125,0.000,1.5
+2025-03-01T00:15:00Z,0.130,0.040,1.2
+```
+
+One `#` line, the header, then one row per quarter-hour. `timestamp` is the
+start of the quarter-hour, in UTC; it is empty when the source had no dates. The
+columns are `consumption:<EAN>` (what a meter draws), `injection:<EAN>` (what it
+injects) and `series:<label>` (a column of a generic table).
+
+### When the file cannot be used
+
+The simulation ends `FAILED`. `GET /{id}` then carries `error_code` and
+`error_params` for the web app to translate, next to the technical
+`error_message`:
+
+| `error_code` | Meaning | `error_params` |
+|---|---|---|
+| `FILE_UNSUPPORTED_FORMAT` | Neither `.csv` nor `.xlsx`; a legacy `.xls` too |  |
+| `FILE_EMPTY` | No header, or no row under it |  |
+| `FILE_INJECTION_COLUMN_NOT_FOUND` | A production column is not in the file | `columns` |
+| `FILE_CONSUMER_COLUMNS_MISSING` | A participant has no column in the file, or (`consumers`) in the mapping, when the key changed after the request | `columns`, `consumers` |
+| `FILE_NON_NUMERIC_VALUE` | A cell is empty or not a number | `column`, `row` (1 = first data row) |
+| `FILE_UNREADABLE` | Anything else, a damaged workbook for instance |  |
 
 ## Getting Started
 
@@ -155,6 +268,8 @@ variable. The main groups are:
 - **CRM database** (`CRM_DATABASE_URL`, `CRM_DB_*` pool settings)
 - **Local database** (`LOCAL_DATABASE_URL`, `LOCAL_DB_*` pool settings)
 - **Messaging** (`NATS_URL`)
+- **Key rules** (`KEY_RULES_CONFIG_PATH`, the shared `reference/key-rules.json`;
+  required by the worker in a container)
 - **Object storage** (`STORAGE_ENDPOINT`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`,
   `STORAGE_SECRET_KEY`, `STORAGE_REGION`)
 - **CORS** (`ALLOW_ORIGIN`)
