@@ -42,11 +42,10 @@ def from_crm_allocation_key(key) -> SimulationKeyInput:
 
 
 def consumer_names_of(key: SimulationKeyInput) -> list[str]:
-    """Canonical consumer order, taken from the first iteration.
+    """Canonical consumer order: every participant, as the iterations first name them.
 
     The file's consumer columns are matched/ordered against this list, and the
-    consumption matrix rows follow it.
+    consumption matrix rows follow it. A participant an iteration does not name
+    receives nothing from it (``run_simulation``).
     """
-    if not key.iterations:
-        return []
-    return [c.name for c in key.iterations[0].consumers]
+    return list(dict.fromkeys(c.name for it in key.iterations for c in it.consumers))

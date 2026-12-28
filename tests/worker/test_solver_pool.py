@@ -35,7 +35,7 @@ import numpy as np
 import pytest
 
 from core.queue.helper import Event
-from shared.const import SIMULATION_SUBJECT
+from shared.const import SIMULATION_SUBJECT, CalculationMethod
 from shared.data_loading import SimulationRawData
 from simulation.inputs import (
     SimulationConsumerInput,
@@ -51,6 +51,8 @@ from worker import main as worker_main
 # Fakes / helpers
 # ---------------------------------------------------------------------------
 
+_METHOD = CalculationMethod.PRORATA_ON_REMAINING
+
 
 def _key() -> SimulationKeyInput:
     return SimulationKeyInput(
@@ -59,7 +61,7 @@ def _key() -> SimulationKeyInput:
         iterations=[
             SimulationIterationInput(
                 number=1,
-                energy_allocated_percentage=-1.0,
+                energy_allocated_percentage=1.0,
                 consumers=[SimulationConsumerInput(name="A", energy_allocated_percentage=-1.0)],
             )
         ],
@@ -227,18 +229,22 @@ def test_solve_payloads_survive_pickling():
 
 
 async def test_run_simulation_inline_when_no_executor(monkeypatch):
-    monkeypatch.setattr(dispatcher, "run_simulation", lambda key, c, va, names: _result())
-    solved = await dispatcher._run_simulation(_key(), _raw(), executor=None, semaphore=None)
+    monkeypatch.setattr(dispatcher, "run_simulation", lambda key, c, va, names, method: _result())
+    solved = await dispatcher._run_simulation(
+        _key(), _raw(), _METHOD, executor=None, semaphore=None
+    )
     assert solved.result == _result()
     assert _read(solved.timeseries_path) == b'{"iterations": []}'
 
 
 async def test_run_simulation_uses_executor_and_semaphore(monkeypatch):
     """Executor branch runs the solve off-loop and releases the semaphore."""
-    monkeypatch.setattr(dispatcher, "run_simulation", lambda key, c, va, names: _result())
+    monkeypatch.setattr(dispatcher, "run_simulation", lambda key, c, va, names, method: _result())
     semaphore = asyncio.Semaphore(1)
     with ThreadPoolExecutor(max_workers=1) as ex:
-        solved = await dispatcher._run_simulation(_key(), _raw(), executor=ex, semaphore=semaphore)
+        solved = await dispatcher._run_simulation(
+            _key(), _raw(), _METHOD, executor=ex, semaphore=semaphore
+        )
     assert solved.result == _result()
     # Semaphore released after the solve so the pool slot is reusable.
     assert semaphore.locked() is False
@@ -253,27 +259,30 @@ async def test_run_simulation_broken_pool_is_a_solver_crash():
             raise BrokenProcessPool("worker died")
 
     with pytest.raises(dispatcher._SolverCrashError, match="worker died"):
-        await dispatcher._run_simulation(_key(), _raw(), executor=_BrokenExecutor(), semaphore=None)
+        await dispatcher._run_simulation(
+            _key(), _raw(), _METHOD, executor=_BrokenExecutor(), semaphore=None
+        )
 
 
 def test_run_simulation_subprocess_calls_run_simulation(monkeypatch):
     """The picklable entry point forwards to run_simulation with the raw arrays."""
     captured: dict = {}
 
-    def fake_run(key, c, va, names):
+    def fake_run(key, c, va, names, *, method):
         captured["names"] = names
+        captured["method"] = method
         return _result()
 
     monkeypatch.setattr(dispatcher, "run_simulation", fake_run)
-    solved = dispatcher._run_simulation_subprocess(_key(), _raw())
+    solved = dispatcher._run_simulation_subprocess(_key(), _raw(), _METHOD)
     assert solved.result == _result()
-    assert captured["names"] == ["A"]
+    assert captured == {"names": ["A"], "method": _METHOD}
 
 
 def test_run_simulation_subprocess_keeps_the_series_out_of_what_it_returns():
     # The real solve: the series go to the file, only the totals come back.
-    solved = dispatcher._run_simulation_subprocess(_key(), _raw())
-    full = dispatcher.run_simulation(_key(), _raw().C, _raw().VA, ["A"])
+    solved = dispatcher._run_simulation_subprocess(_key(), _raw(), _METHOD)
+    full = dispatcher.run_simulation(_key(), _raw().C, _raw().VA, ["A"], method=_METHOD)
 
     assert solved.result == dispatcher.timeseries.without_series(full)
     assert solved.result.iterations[0].consumers[0].surplus == []
@@ -289,7 +298,7 @@ def test_run_simulation_subprocess_removes_its_file_when_it_cannot_return(monkey
     monkeypatch.setattr(dispatcher.timeseries, "without_series", broken)
 
     with pytest.raises(MemoryError):
-        dispatcher._run_simulation_subprocess(_key(), _raw())
+        dispatcher._run_simulation_subprocess(_key(), _raw(), _METHOD)
 
     assert list(tmp_path.iterdir()) == []
 
@@ -299,11 +308,13 @@ async def test_a_real_solver_process_returns_the_totals_and_writes_the_series():
     # is the series-free result and a path, and the file is complete.
     pool = worker_main._SolverPool(1, worker_main._init_solver_process)
     try:
-        solved = await dispatcher._run_simulation(_key(), _raw(), executor=pool, semaphore=None)
+        solved = await dispatcher._run_simulation(
+            _key(), _raw(), _METHOD, executor=pool, semaphore=None
+        )
     finally:
         pool.shutdown(wait=True)
     try:
-        full = dispatcher.run_simulation(_key(), _raw().C, _raw().VA, ["A"])
+        full = dispatcher.run_simulation(_key(), _raw().C, _raw().VA, ["A"], method=_METHOD)
         assert solved.result == dispatcher.timeseries.without_series(full)
         buffer = io.BytesIO()
         dispatcher.timeseries.write_json(full, buffer)

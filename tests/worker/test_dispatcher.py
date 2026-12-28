@@ -14,6 +14,7 @@ when the object was already missing.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from unittest.mock import AsyncMock, MagicMock
 
@@ -244,11 +245,92 @@ async def test_empty_cell_marks_failed_before_the_solve(monkeypatch, patched_sav
 
     assert msg.acked and not msg.naked
     save_failure.assert_awaited_once_with(
-        1, "parse_failed: column 'C0' has 1 empty or non-numeric cell(s), the first in data row 2"
+        1,
+        "parse_failed: column 'C0' has 1 empty or non-numeric cell(s), the first in data row 2",
+        error_code="FILE_NON_NUMERIC_VALUE",
+        error_params={"column": "C0", "row": 2},
     )
     save_success.assert_not_awaited()
     solve.assert_not_called()
     dispatcher.storage.delete.assert_awaited_once_with(_KEY)
+
+
+@pytest.mark.parametrize(
+    ("content", "file_name", "error_code", "error_params"),
+    [
+        (b"production,C0\n1,2\n", "data.ods", "FILE_UNSUPPORTED_FORMAT", None),
+        (b"production,C0\n", "data.csv", "FILE_EMPTY", None),
+        (
+            b"P,C0\n1,2\n",
+            "data.csv",
+            "FILE_INJECTION_COLUMN_NOT_FOUND",
+            {"columns": ["production"]},
+        ),
+        (b"production,C1\n1,2\n", "data.csv", "FILE_CONSUMER_COLUMNS_MISSING", {"columns": ["C0"]}),
+        (b"not a workbook", "data.xlsx", "FILE_UNREADABLE", None),
+    ],
+    ids=["format", "empty", "injection", "consumers", "unreadable"],
+)
+async def test_a_file_that_cannot_be_used_fails_with_its_code(
+    content, file_name, error_code, error_params, monkeypatch, patched_save, stub_pipeline
+):
+    save_success, save_failure = patched_save
+    monkeypatch.setattr(dispatcher.data_loading, "load", parse_upload)
+    snapshot = dataclasses.replace(_snapshot(), file_name=file_name)
+    monkeypatch.setattr(dispatcher, "_snapshot_simulation", AsyncMock(return_value=snapshot))
+    dispatcher.storage.download.return_value = content
+    msg = FakeMsg(_event_bytes(1))
+
+    await dispatcher._make_handler()(msg)
+
+    assert msg.acked and not msg.naked
+    save_failure.assert_awaited_once()
+    assert save_failure.await_args.args[1].startswith("parse_failed")
+    assert save_failure.await_args.kwargs["error_code"] == error_code
+    assert save_failure.await_args.kwargs.get("error_params") == error_params
+    save_success.assert_not_awaited()
+    dispatcher.storage.delete.assert_awaited_once_with(_KEY)
+
+
+async def test_a_column_mapping_drives_the_parse(monkeypatch, patched_save, stub_pipeline):
+    _save_success, save_failure = patched_save
+    monkeypatch.setattr(dispatcher.data_loading, "load", parse_upload)
+    snapshot = dataclasses.replace(
+        _snapshot(),
+        injection_name=None,
+        column_mapping={"consumers": {"C0": "consumption:1"}, "injection": ["inj:1", "inj:2"]},
+    )
+    monkeypatch.setattr(dispatcher, "_snapshot_simulation", AsyncMock(return_value=snapshot))
+    dispatcher.storage.download.return_value = (
+        b"#optimce-consumption-v1;format=ores;restored_cells=0\n"
+        b"timestamp,consumption:1,inj:1,inj:2\n2025-03-01T00:00:00Z,0.5,1,2\n"
+    )
+    solve = MagicMock(return_value=_result())
+    monkeypatch.setattr(dispatcher, "run_simulation", solve)
+
+    await dispatcher._make_handler()(FakeMsg(_event_bytes(1)))
+
+    save_failure.assert_not_awaited()
+    _key_input, consumption, production, names = solve.call_args.args
+    assert names == ["C0"]
+    assert consumption.tolist() == [[0.5]]
+    assert production.tolist() == [[3]]
+
+
+@pytest.mark.parametrize(
+    ("regulator", "method"),
+    [("BE-WAL-CWAPE", "PRORATA_ON_REMAINING"), ("BE-BRU-BRUGEL", "PRORATA_ON_INITIAL")],
+)
+async def test_the_communitys_regulator_says_how_the_key_is_computed(
+    regulator, method, monkeypatch, patched_save, stub_pipeline
+):
+    save_success, _save_failure = patched_save
+    monkeypatch.setattr(dispatcher, "_read_crm_regulator", AsyncMock(return_value=regulator))
+
+    await dispatcher._make_handler()(FakeMsg(_event_bytes(1)))
+
+    assert dispatcher.run_simulation.call_args.kwargs == {"method": method}
+    assert save_success.await_args.args[3] == method
 
 
 async def test_compute_error_marks_failed(monkeypatch, patched_save, stub_pipeline):
@@ -332,7 +414,7 @@ async def test_success_hands_persistence_the_series_file_then_deletes_it(
     save_success, _save_failure = patched_save
     seen: dict = {}
 
-    async def save(simulation_id, result, timeseries_path):
+    async def save(simulation_id, result, timeseries_path, method):
         seen["result"] = result
         seen["json"] = _read(timeseries_path)
 

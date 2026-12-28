@@ -63,6 +63,17 @@ class _SimulationErrors:
     # api/simulation/service.py::FULL_TIMESERIES_MAX_BYTES.
     TIMESERIES_TOO_LARGE = Error(code=2120, key="ERRORS.SIMULATION.TIMESERIES_TOO_LARGE")
 
+    # --- Column mapping of an uploaded file (shared/column_mapping.py) ------
+    INVALID_COLUMN_MAPPING = Error(code=2121, key="ERRORS.SIMULATION.INVALID_COLUMN_MAPPING")
+    # {columns}
+    COLUMN_MAPPED_TWICE = Error(code=2122, key="ERRORS.SIMULATION.COLUMN_MAPPED_TWICE")
+    # {consumers}: participants of the key the mapping gives no column to.
+    KEY_CONSUMERS_NOT_MAPPED = Error(code=2123, key="ERRORS.SIMULATION.KEY_CONSUMERS_NOT_MAPPED")
+    # Neither injection_name nor column_mapping: nothing says what is produced.
+    INJECTION_NAME_REQUIRED = Error(code=2124, key="ERRORS.SIMULATION.INJECTION_NAME_REQUIRED")
+    # The key hands out more energy than there is (simulation/key_checks.py).
+    KEY_NOT_COMPUTABLE = Error(code=2125, key="ERRORS.SIMULATION.KEY_NOT_COMPUTABLE")
+
 
 class _Errors:
     auth = _AuthErrors()

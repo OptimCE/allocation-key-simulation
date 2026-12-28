@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     LOCAL_DB_POOL_RECYCLE: int = 3600  # seconds — recycle connections after 1 hour
     LOCAL_DB_POOL_TIMEOUT: int = 30  # seconds — wait for available connection
     LOCAL_DB_SSL: bool = False  # enable SSL/TLS for database connection
+    # ---- Rules of the allocation keys ----
+    # The shared reference/key-rules.json, one entry per regulator. Read by the worker only.
+    # Empty: the monorepo checkout's copy, one level up. Required in a container.
+    KEY_RULES_CONFIG_PATH: str = ""
+
     # ---- NATS ----
     NATS_URL: str = ""
 

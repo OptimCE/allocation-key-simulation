@@ -6,6 +6,7 @@ from uuid import uuid4
 from fastapi import UploadFile
 
 from api.simulation import timeseries_reader, upload_shape
+from api.simulation.column_mapping import require_every_consumer
 from api.simulation.mappers import to_simulation_detail, to_simulation_schema
 from api.simulation.repository import SimulationRepository
 from api.simulation.schemas import (
@@ -32,6 +33,8 @@ from shared.crm_preflight import Preflight
 from shared.crm_repository import CRMRepository
 from shared.custom_errors import errors
 from shared.models.local_models import SimulationModel
+from simulation.inputs import SimulationInputError, SimulationKeyInput
+from simulation.key_checks import require_computable
 from simulation.key_mapping import (
     consumer_names_of,
     from_crm_allocation_key,
@@ -73,6 +76,15 @@ async def _read_within_cap(file: UploadFile, max_bytes: int) -> bytes:
             raise ErrorException(error=errors.simulation.FILE_TOO_LARGE, status_code=413)
         buffer.extend(chunk)
     return bytes(buffer)
+
+
+def _refuse_uncomputable(key: SimulationKeyInput) -> None:
+    """Refuse, before anything is queued, a key the worker could only fail on."""
+    try:
+        require_computable(key)
+    except SimulationInputError as exc:
+        logger.info("Key %r cannot be simulated: %s", key.name, exc)
+        raise ErrorException(error=errors.simulation.KEY_NOT_COMPUTABLE, status_code=422) from exc
 
 
 class SimulationService:
@@ -205,6 +217,7 @@ class SimulationService:
         key = await self.crm_repository.get_allocation_key(req.id_key, community_id)
         if key is None:
             raise ErrorException(error=errors.simulation.KEY_NOT_FOUND, status_code=404)
+        _refuse_uncomputable(from_crm_allocation_key(key))
 
         # Re-run the pre-flight rather than trusting whatever the client saw:
         # the preview may be minutes old, and an import can have landed since.
@@ -285,6 +298,11 @@ class SimulationService:
         key = await self.crm_repository.get_allocation_key(req.id_key, community_id)
         if key is None:
             raise ErrorException(error=errors.simulation.KEY_NOT_FOUND, status_code=404)
+        key_input = from_crm_allocation_key(key)
+        _refuse_uncomputable(key_input)
+        consumer_names = consumer_names_of(key_input)
+        if req.column_mapping is not None:
+            require_every_consumer(req.column_mapping, consumer_names)
 
         # 2. Read the upload body, bounded at UPLOAD_MAX_BODY_BYTES so a chunked
         # request (no Content-Length, unscreened by the middleware) can't exhaust
@@ -303,9 +321,8 @@ class SimulationService:
         shape = upload_shape.measure(content, file_name)
         if shape is not None:
             _columns, data_rows = shape
-            key_input = from_crm_allocation_key(key)
             oversize = problem_size.too_large(
-                len(consumer_names_of(key_input)), data_rows, len(key_input.iterations)
+                len(consumer_names), data_rows, len(key_input.iterations)
             )
             if oversize:
                 logger.info("Upload refused for community %d: %s", community_id, oversize)
@@ -326,12 +343,14 @@ class SimulationService:
 
         # 4. Persist the simulation row. If the DB write fails, the uploaded
         # object is orphaned — clean it up.
+        mapping = req.column_mapping
         model = SimulationModel(
             name=req.name,
             id_community=community_id,
             file_storage_key=storage_key,
             file_name=file_name,
-            injection_name=req.injection_name,
+            injection_name=req.injection_name if mapping is None else None,
+            column_mapping=None if mapping is None else mapping.model_dump(),
             id_key=req.id_key,
             key_name=key.name,
             status=SimulationStatus.PENDING,
@@ -354,7 +373,7 @@ class SimulationService:
                     "id_key": req.id_key,
                     "key_name": key.name,
                     "file_name": file_name,
-                    "injection_name": req.injection_name,
+                    "injection_name": model.injection_name,
                 },
             )
         )

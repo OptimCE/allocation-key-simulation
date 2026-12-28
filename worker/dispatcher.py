@@ -71,6 +71,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import BrokenExecutor, Executor
+from typing import Any
 
 from nats.aio.msg import Msg
 from nats.js import JetStreamContext
@@ -80,14 +81,22 @@ from core import metrics as app_metrics
 from core import storage
 from core.database.database import AsyncSessionCRMFactory, AsyncSessionLocalFactory
 from core.queue.helper import Event, subscribe_durable
-from shared import crm_preflight, crm_timeseries, data_loading, problem_size
-from shared.const import SIMULATION_SUBJECT, DataSource, SimulationStatus
+from shared import crm_preflight, crm_timeseries, data_loading, key_rules, problem_size
+from shared.column_mapping import ColumnMapping
+from shared.const import (
+    SIMULATION_SUBJECT,
+    CalculationMethod,
+    DataSource,
+    FileErrorCode,
+    SimulationStatus,
+)
 from shared.crm_meter_repository import CrmMeterRepository
 from shared.crm_repository import CRMRepository
 from shared.models.local_models import SimulationModel
-from simulation.compute import SimulationInputError, run_simulation
+from simulation.compute import run_simulation
 from simulation.inputs import (
     SimulationConsumerInput,
+    SimulationInputError,
     SimulationIterationInput,
     SimulationKeyInput,
 )
@@ -159,6 +168,8 @@ class _SimulationSnapshot:
     id_key: int
     id_community: int
     status: int
+    # FILE only, and only when the upload came with one (ColumnMapping, as stored).
+    column_mapping: dict[str, Any] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -366,7 +377,7 @@ def _delivery_count(msg: Msg) -> int | None:
 
 
 def _run_simulation_subprocess(
-    key: SimulationKeyInput, raw: data_loading.SimulationRawData
+    key: SimulationKeyInput, raw: data_loading.SimulationRawData, method: CalculationMethod
 ) -> _Solved:
     """Top-level, picklable entry executed inside a solver pool process.
 
@@ -381,7 +392,7 @@ def _run_simulation_subprocess(
     bytes per participant, timestep and iteration, and would otherwise be
     pickled here and rebuilt in the main process.
     """
-    result = run_simulation(key, raw.C, raw.VA, raw.consumer_names)
+    result = run_simulation(key, raw.C, raw.VA, raw.consumer_names, method=method)
     path = timeseries.to_temp_file(result)
     try:
         return _Solved(result=timeseries.without_series(result), timeseries_path=path)
@@ -393,6 +404,7 @@ def _run_simulation_subprocess(
 async def _run_simulation(
     key: SimulationKeyInput,
     raw: data_loading.SimulationRawData,
+    method: CalculationMethod,
     *,
     executor: Executor | None,
     semaphore: asyncio.Semaphore | None,
@@ -407,13 +419,13 @@ async def _run_simulation(
     use.
     """
     if executor is None:
-        return _run_simulation_subprocess(key, raw)
+        return _run_simulation_subprocess(key, raw, method)
     loop = asyncio.get_running_loop()
     try:
-        if semaphore is None:
-            return await loop.run_in_executor(executor, _run_simulation_subprocess, key, raw)
-        async with semaphore:
-            return await loop.run_in_executor(executor, _run_simulation_subprocess, key, raw)
+        async with semaphore or contextlib.nullcontext():
+            return await loop.run_in_executor(
+                executor, _run_simulation_subprocess, key, raw, method
+            )
     except BrokenExecutor as exc:
         # A pool worker died abnormally (OOM kill, native crash). That breaks the
         # whole pool, so every solve running in it lands here, not only the one
@@ -470,6 +482,7 @@ async def _process(
     # meter EANs against them.
     try:
         key_model = await _read_crm_key(snapshot.id_key, snapshot.id_community)
+        regulator = await _read_crm_regulator(snapshot.id_community)
     except Exception as exc:
         # CRM read failures are transient (connection/timeout) — redeliver.
         raise _TransientError(f"crm read: {exc}") from exc
@@ -515,7 +528,10 @@ async def _process(
     # ---- Step 5: run the simulation off the event loop ----------------
     start = time.perf_counter()
     try:
-        solved = await _run_simulation(key_input, raw, executor=executor, semaphore=semaphore)
+        method = key_rules.calculation_method(regulator)
+        solved = await _run_simulation(
+            key_input, raw, method, executor=executor, semaphore=semaphore
+        )
     except _SolverCrashError as exc:
         app_metrics.simulation_duration.record(time.perf_counter() - start, {"status": "failed"})
         return await _after_solver_crash(simulation_id, msg, exc, snapshot.file_storage_key)
@@ -532,7 +548,7 @@ async def _process(
 
     # ---- Step 6: persist the result ------------------------------------
     try:
-        await persistence.save_success(simulation_id, solved.result, solved.timeseries_path)
+        await persistence.save_success(simulation_id, solved.result, solved.timeseries_path, method)
     except Exception as exc:
         # DB/storage failures during persist are transient — redeliver. Do NOT
         # delete the source file here.
@@ -622,19 +638,23 @@ async def _load_from_file(
         raise _TransientError(f"storage download: {exc}") from exc
 
     try:
-        return data_loading.load(
-            content, snapshot.file_name, snapshot.injection_name or "", consumer_names
+        mapping = (
+            None
+            if snapshot.column_mapping is None
+            else ColumnMapping.model_validate(snapshot.column_mapping)
         )
-    except (
-        data_loading.InvalidInjectionColumnError,
-        data_loading.UnsupportedFileFormatError,
-        data_loading.ConsumerColumnsError,
-        data_loading.NonFiniteValueError,
-    ) as exc:
-        await persistence.save_failure(snapshot.id, f"parse_failed: {exc}")
+        return data_loading.load(
+            content, snapshot.file_name, snapshot.injection_name or "", consumer_names, mapping
+        )
+    except data_loading.DataFileError as exc:
+        await persistence.save_failure(
+            snapshot.id, f"parse_failed: {exc}", error_code=exc.code, error_params=exc.params
+        )
         return _Terminal(storage_key=snapshot.file_storage_key)
     except Exception as exc:
-        await persistence.save_failure(snapshot.id, f"parse_failed_unexpected: {exc}")
+        await persistence.save_failure(
+            snapshot.id, f"parse_failed_unexpected: {exc}", error_code=FileErrorCode.UNREADABLE
+        )
         return _Terminal(storage_key=snapshot.file_storage_key)
 
 
@@ -699,12 +719,7 @@ async def _load_from_crm(
         return data_loading.to_simulation_raw_data(
             frame, crm_timeseries.INJECTION_COLUMN, preflight.participants
         )
-    except (
-        crm_timeseries.CrmPivotError,
-        data_loading.InvalidInjectionColumnError,
-        data_loading.ConsumerColumnsError,
-        data_loading.NonFiniteValueError,
-    ) as exc:
+    except (crm_timeseries.CrmPivotError, data_loading.DataFileError) as exc:
         await persistence.save_failure(snapshot.id, f"crm_pivot_failed: {exc}")
         return _Terminal(storage_key=None)
     except Exception as exc:
@@ -719,6 +734,12 @@ async def _read_crm_key(id_key: int, id_community: int):
     """
     async with AsyncSessionCRMFactory() as crm_session:
         return await CRMRepository(crm_session).get_allocation_key(id_key, id_community)
+
+
+async def _read_crm_regulator(id_community: int) -> str | None:
+    """The community's regulator, read when the run is computed: its rules say how."""
+    async with AsyncSessionCRMFactory() as crm_session:
+        return await CRMRepository(crm_session).get_regulator(id_community)
 
 
 async def _delete_safely(key: str) -> None:
@@ -744,4 +765,5 @@ async def _snapshot_simulation(simulation_id: int) -> _SimulationSnapshot | None
             id_key=row.id_key,
             id_community=row.id_community,
             status=int(row.status),
+            column_mapping=row.column_mapping,
         )

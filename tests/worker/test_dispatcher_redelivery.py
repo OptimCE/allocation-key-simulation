@@ -41,7 +41,7 @@ import pytest
 from nats.errors import ConnectionClosedError, NotJSMessageError
 
 from core.queue.helper import Event
-from shared.const import DataSource, SimulationStatus
+from shared.const import CalculationMethod, DataSource, SimulationStatus
 from shared.data_loading import SimulationRawData
 from simulation.inputs import (
     SimulationConsumerInput,
@@ -145,6 +145,9 @@ class _CrashingPool(Executor):
         return future
 
 
+_METHOD = CalculationMethod.PRORATA_ON_REMAINING
+
+
 def _key() -> SimulationKeyInput:
     return SimulationKeyInput(
         name="k",
@@ -178,14 +181,14 @@ def _result() -> KeySimResult:
     )
 
 
-def _quick_solve(key, c, va, names) -> KeySimResult:
+def _quick_solve(key, c, va, names, *, method) -> KeySimResult:
     return _result()
 
 
 def _blocking_solve(release: threading.Event, error: Exception | None = None):
     """A solve that blocks its thread until ``release`` is set."""
 
-    def solve(key, c, va, names) -> KeySimResult:
+    def solve(key, c, va, names, *, method) -> KeySimResult:
         if not release.wait(timeout=10):
             raise TimeoutError("the test never released the solve")
         if error is not None:
@@ -335,7 +338,7 @@ async def test_storing_a_large_result_also_sends_in_progress_acks(
     _use_solve(monkeypatch, _quick_solve)
     stored = asyncio.Event()
 
-    async def slow_save(simulation_id, result, timeseries_path) -> None:
+    async def slow_save(simulation_id, result, timeseries_path, method) -> None:
         await stored.wait()
 
     save_success.side_effect = slow_save
@@ -516,7 +519,9 @@ async def test_run_simulation_reports_a_broken_pool_as_a_solver_crash():
     slot = asyncio.Semaphore(1)
 
     with pytest.raises(dispatcher._SolverCrashError, match="terminated abruptly"):
-        await dispatcher._run_simulation(_key(), _raw(), executor=_CrashingPool(), semaphore=slot)
+        await dispatcher._run_simulation(
+            _key(), _raw(), _METHOD, executor=_CrashingPool(), semaphore=slot
+        )
 
     assert slot.locked() is False
 
@@ -537,7 +542,7 @@ async def test_a_killed_solver_process_is_reported_as_a_solver_crash():
     try:
         with pytest.raises(dispatcher._SolverCrashError):
             await asyncio.wait_for(
-                dispatcher._run_simulation(_key(), _raw(), executor=pool, semaphore=None),
+                dispatcher._run_simulation(_key(), _raw(), _METHOD, executor=pool, semaphore=None),
                 timeout=60,
             )
     finally:

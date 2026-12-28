@@ -11,7 +11,7 @@ import openpyxl
 import pytest
 
 from api.simulation.upload_shape import measure
-from shared.data_loading import parse_file
+from shared.data_loading import parse_file, without_timestamps
 
 
 def _xlsx(*sheets: list[list[object]]) -> bytes:
@@ -45,7 +45,7 @@ def _rezip(
 
 
 def _pandas_shape(content: bytes, file_name: str) -> tuple[int, int]:
-    frame = parse_file(content, file_name)
+    frame = parse_file(content, file_name).dataframe
     return len(frame.columns), len(frame)
 
 
@@ -67,6 +67,54 @@ def _pandas_shape(content: bytes, file_name: str) -> tuple[int, int]:
 )
 def test_csv_counts_what_the_worker_parses(content):
     assert measure(content, "data.csv") == (3, 2) == _pandas_shape(content, "data.csv")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"#optimce-consumption-v1;format=ores;restored_cells=0\na,b,production\n1,2,3\n4,5,6\n",
+        b"a;b;production\n1,5;2;3\n4;5;6\n",
+        b"\xef\xbb\xbfa\tb\tproduction\n1\t2\t3\n4\t5\t6\n",
+    ],
+    ids=["comment", "semicolon", "bom-tab"],
+)
+def test_csv_layouts_count_the_same(content):
+    assert measure(content, "data.csv") == (3, 2) == _pandas_shape(content, "data.csv")
+
+
+def test_csv_does_not_count_a_column_of_dates():
+    content = b"timestamp,a,production\n2025-03-01T00:00:00Z,1,2\n"
+
+    assert measure(content, "data.csv") == (2, 1)
+    assert without_timestamps(parse_file(content, "data.csv").dataframe).shape == (1, 2)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"Quand;a;production\n2025-03-01;1;2\n2025-03-02;1;2\n",
+        b"Datum;a;production\n1;1;2\n2;1;2\n",
+    ],
+    ids=["by-content", "by-label"],
+)
+def test_csv_recognises_the_dates_like_the_worker(content):
+    frame = without_timestamps(parse_file(content, "data.csv").dataframe)
+
+    assert measure(content, "data.csv") == (2, 2) == (len(frame.columns), len(frame))
+
+
+def test_csv_with_the_line_ends_of_excel_for_mac():
+    content = b"a;b;production\r1;2;3\r4;5;6\r"
+
+    assert measure(content, "data.csv") == (3, 2) == _pandas_shape(content, "data.csv")
+
+
+def test_csv_with_thousands_of_meters():
+    # A line of over 131,072 characters, where csv.reader gives up.
+    header = ";".join(f"consumption:5414482000{i:08d}" for i in range(5000))
+    content = f"{header}\n{';'.join(['0,5'] * 5000)}\n".encode()
+
+    assert measure(content, "data.csv") == (5000, 1) == _pandas_shape(content, "data.csv")
 
 
 def test_csv_extension_is_case_insensitive():

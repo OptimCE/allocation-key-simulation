@@ -188,6 +188,25 @@ async def test_start_simulation_sizes_the_run_by_the_keys_participants_not_the_c
     mock_upload.assert_awaited_once()
 
 
+@patch("api.simulation.service.storage.upload", new_callable=AsyncMock)
+@patch("api.simulation.service.get_jetstream", return_value=MagicMock())
+@patch("api.simulation.service.send_event", new_callable=AsyncMock)
+async def test_start_simulation_refuses_a_key_that_shares_more_than_there_is(
+    mock_send, mock_js, mock_upload, client, db_session
+):
+    community = await _community_with_subscription(db_session)
+    key = await create_crm_key(
+        db_session, id_community=community.id, energy_allocated_percentage=0.55
+    )
+    response = await client.post(
+        "/", headers=_admin_headers(community), **_multipart_payload(id_key=key.id)
+    )
+    assert response.status_code == 422
+    assert response.json()["error_code"] == 2125  # KEY_NOT_COMPUTABLE
+    mock_upload.assert_not_awaited()
+    mock_send.assert_not_awaited()
+
+
 @patch("api.simulation.service.storage.delete", new_callable=AsyncMock)
 @patch("api.simulation.service.storage.upload", new_callable=AsyncMock)
 @patch("api.simulation.service.get_jetstream", return_value=MagicMock())

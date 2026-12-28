@@ -16,6 +16,7 @@ from shared.models.local_models import (
     SimulationKeyResultModel,
     SimulationModel,
 )
+from simulation.key_checks import TOTAL_TOLERANCE, is_prorata
 
 
 def to_simulation_schema(simulation: SimulationModel) -> Simulation:
@@ -74,6 +75,33 @@ def to_key_result_schema(key_result: SimulationKeyResultModel) -> KeyResult:
     )
 
 
+def _is_outdated(simulation: SimulationModel) -> bool:
+    """Whether the result would differ if the simulation were run again today.
+
+    Only for a result without a ``calculation_method``: those are left as they were when the
+    calculation was corrected (``simulation/compute.py`` lists the three corrections, in the
+    order they are looked for here).
+    """
+    result = simulation.key_result
+    if result is None or simulation.calculation_method is not None:
+        return False
+    iterations = sorted(result.iterations, key=lambda it: it.number)
+    lost = (
+        result.energy_allocated_total
+        - result.energy_allocated_consumed_total
+        - result.surplus_total
+    )
+    return (
+        any(
+            is_prorata(consumer.energy_allocated_percentage)
+            for iteration in iterations[1:]
+            for consumer in iteration.consumers
+        )
+        or lost > TOTAL_TOLERANCE * result.energy_allocated_total
+        or any(it.energy_allocated_percentage < 1 - TOTAL_TOLERANCE for it in iterations[:1])
+    )
+
+
 def to_simulation_detail(simulation: SimulationModel) -> SimulationDetail:
     return SimulationDetail(
         id=simulation.id,
@@ -82,6 +110,10 @@ def to_simulation_detail(simulation: SimulationModel) -> SimulationDetail:
         id_key=simulation.id_key,
         key_name=simulation.key_name,
         error_message=simulation.error_message,
+        error_code=simulation.error_code,
+        error_params=simulation.error_params,
+        column_mapping=simulation.column_mapping,
+        outdated_calculation=_is_outdated(simulation),
         has_timeseries=simulation.result_storage_key is not None,
         key_result=(to_key_result_schema(simulation.key_result) if simulation.key_result else None),
     )

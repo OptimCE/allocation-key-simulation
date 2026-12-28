@@ -2,6 +2,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from core.database.models import Community
 from shared.models.crm_models import AllocationKeyModel, IterationModel
 
 
@@ -31,3 +32,10 @@ class CRMRepository:
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def get_regulator(self, id_community: int) -> str | None:
+        """The code of the community's regulator, whose rules its keys follow."""
+        regulator: str | None = await self.session.scalar(
+            select(Community.regulator).where(Community.id == id_community)
+        )
+        return regulator

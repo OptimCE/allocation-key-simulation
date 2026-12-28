@@ -20,6 +20,8 @@ async def error_exception_handler(request: Request, exc: ErrorException) -> JSON
     add_exception(exc)  # marks span as ERROR
     locale = current_locale.get()
     message = translate(exc.error.key, locale=locale)
+    if exc.params:
+        message = message.format(**exc.params)
     # request_id / user_id / community_id / user_role are injected onto every
     # record by RequestIdFilter (core/logging.py) so we don't repeat them here.
     logger.warning(

@@ -22,6 +22,10 @@ class Community(CrmBase):
         nullable=False,
         unique=True,
     )
+    # A code of the shared reference/regulators.json.
+    regulator: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default="BE-WAL-CWAPE"
+    )
     created_at: Mapped[datetime.datetime] = mapped_column(
         TIMESTAMP,
         nullable=False,

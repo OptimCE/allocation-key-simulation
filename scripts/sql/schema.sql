@@ -33,6 +33,14 @@ INSERT into schema_version (version, description) VALUES(
        2, 'Allow CRM-sourced simulations (source, sharing operation, period)'
 ) ON CONFLICT DO NOTHING;
 
+INSERT into schema_version (version, description) VALUES(
+       3, 'Column mapping of an uploaded file, coded file errors'
+) ON CONFLICT DO NOTHING;
+
+INSERT into schema_version (version, description) VALUES(
+       4, 'Calculation method of a simulation'
+) ON CONFLICT DO NOTHING;
+
 
 -- ---- simulation ------------------------------------------------------------
 -- One row per simulation request. Holds the source file reference, a snapshot
@@ -53,10 +61,14 @@ CREATE TABLE IF NOT EXISTS simulation (
 
     -- FILE only. file_storage_key is the object key inside STORAGE_BUCKET
     -- (MinIO). The service uploads on creation; the worker deletes on terminal
-    -- outcomes. injection_name names the production column inside the file.
+    -- outcomes. Either injection_name names the production column inside the
+    -- file, whose other headers are then the participants' names, or
+    -- column_mapping says which column is what:
+    -- {"consumers": {"<name in the key>": "<column>"}, "injection": ["<column>"]}
     file_storage_key   VARCHAR(512) NULL,
     file_name          VARCHAR(255) NULL,
     injection_name     VARCHAR(255) NULL,
+    column_mapping     JSONB        NULL,
 
     -- CRM only. The sharing operation and the inclusive local date range read
     -- from meter_consumption. No FK: the CRM lives in a separate database.
@@ -71,6 +83,16 @@ CREATE TABLE IF NOT EXISTS simulation (
     -- Execution state: 0=PENDING, 1=SUCCESS, 2=FAILED
     status             INTEGER      NOT NULL DEFAULT 0,
     error_message      TEXT         NULL,
+    -- Set beside error_message when the uploaded file is what failed: a code the
+    -- web app translates (shared/const.py, FileErrorCode) and what it names.
+    error_code         VARCHAR(64)  NULL,
+    error_params       JSONB        NULL,
+
+    -- What the prorata of the second and later iterations was computed on:
+    -- PRORATA_ON_REMAINING or PRORATA_ON_INITIAL (shared/const.py,
+    -- CalculationMethod). Set with the result; NULL on the results older than
+    -- migration 004.
+    calculation_method VARCHAR(32)  NULL,
 
     -- Object key of the per-timestep time-series JSON written on success.
     result_storage_key VARCHAR(512) NULL,
@@ -87,7 +109,7 @@ CREATE TABLE IF NOT EXISTS simulation (
         (source = 1
             AND file_storage_key IS NOT NULL
             AND file_name        IS NOT NULL
-            AND injection_name   IS NOT NULL)
+            AND (injection_name IS NOT NULL OR column_mapping IS NOT NULL))
      OR (source = 2
             AND id_sharing_operation IS NOT NULL
             AND period_start         IS NOT NULL

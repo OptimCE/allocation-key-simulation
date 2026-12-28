@@ -2,38 +2,38 @@
 
 Stress-tests an existing allocation key against real consumption/production
 data and returns per-consumer, per-iteration and key-level metrics. This is a
-pure function of ``(key, C, VA, consumer_names)`` — no DB, no network I/O. The
-worker loads the data and persists the result.
+pure function of ``(key, C, VA, consumer_names, method)`` — no DB, no network
+I/O. The worker loads the data and persists the result.
 
-Ported from ``SimulateurMS/simulateur_module/{simulateur,computation_library}``.
-Two intentional clarifications of the legacy behaviour, both documented inline:
+Ported from ``SimulateurMS/simulateur_module/{simulateur,computation_library}``,
+then corrected (December 2026) on three points; ``simulation.calculation_method``
+is NULL for the runs made before.
 
-* PRORATA weights are computed once from the original consumption and reused
-  for a consumer across all iterations. The legacy only persisted the weights
-  on iteration 0's consumer objects, so later iterations read an unset default;
-  reusing the iteration-0 weights is the behaviour that branch clearly intended.
-* The per-timestep ``sharing_rate`` / ``self_sufficiency_rate`` divisions are
-  guarded against zero denominators. The legacy guarded only the scalar totals,
-  leaving the per-timestep arrays able to emit inf/NaN at zero-production or
-  zero-consumption timesteps.
+* From the second iteration on, a PRORATA consumer's weight follows ``method``:
+  what they still have to cover (what the CWaPE asks for, CD-23d27-CWaPE-0928,
+  section 4.2) or their whole consumption, as before.
+* What an iteration passes on is everything it had and nobody consumed. Shares
+  that total less than 100 %, or a timestep where no PRORATA consumer needs
+  anything, used to lose energy.
+* The key's sharing rate and surplus are those of the whole injection. They used
+  to be those of the first iteration's part of it, so that a key starting at 50 %
+  could show a rate above 100 %.
 
 Allocation modes (per consumer, per iteration), from
 ``energy_allocated_percentage``:
 * FIXED (``>= 0``): ``allocated[t] = available_production[t] * pct``
 * PRORATA (``== -1``): ``allocated[t] = available_production[t] * share[t]``
-  where ``share`` is the consumer's fraction of total consumption.
+  where ``share`` is the consumer's fraction of what is measured by ``method``.
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-from simulation.inputs import SimulationKeyInput
+from shared.const import CalculationMethod
+from simulation.inputs import SimulationInputError, SimulationKeyInput
+from simulation.key_checks import is_prorata, require_computable
 from simulation.result import ConsumerSimResult, IterationSimResult, KeySimResult
-
-
-class SimulationInputError(ValueError):
-    """Structurally invalid simulation inputs (a deterministic failure)."""
 
 
 def _relu(x: np.ndarray) -> np.ndarray:
@@ -56,15 +56,17 @@ def run_simulation(
     C: np.ndarray,
     VA: np.ndarray,
     consumer_names: list[str],
+    *,
+    method: CalculationMethod,
 ) -> KeySimResult:
     """Run the full multi-iteration simulation.
 
     ``C`` is the consumption matrix ``(n_consumers, T)`` whose rows are aligned
     to ``consumer_names``; ``VA`` is the production matrix ``(n_consumers, T)``
-    with the production profile broadcast across every row.
+    with the production profile broadcast across every row. ``method`` is the
+    regulator's (``shared.key_rules.calculation_method``).
     """
-    if not key.iterations:
-        raise SimulationInputError("key has no iterations")
+    require_computable(key)
     if not consumer_names:
         raise SimulationInputError("no consumers")
 
@@ -82,38 +84,36 @@ def run_simulation(
 
     timesteps = C.shape[1]
     production = VA[0]  # production series (all VA rows are identical)
-    total_consumption_per_time = C.sum(axis=0)  # (T,)
 
-    # PRORATA weights: consumer j's share of total consumption at each timestep,
-    # computed ONCE from the original consumption and reused across iterations.
-    prorata_weights = _safe_divide(C, total_consumption_per_time[None, :])  # (n, T)
+    # What is still to cover, and the energy the iterations before left over.
+    consumption_matrix = C
+    carried_series = np.zeros(timesteps)
+    released = 0.0  # share of the injection handed out so far
 
     iteration_results: list[IterationSimResult] = []
-    prev_residual_matrix: np.ndarray | None = None
-    prev_surplus_series: np.ndarray | None = None
 
     for it in key.iterations:
+        # A consumer the iteration does not name receives nothing from it.
         name_to_pct = {c.name: c.energy_allocated_percentage for c in it.consumers}
-        try:
-            pcts = np.array([name_to_pct[name] for name in consumer_names], dtype=np.float64)
-        except KeyError as exc:
-            raise SimulationInputError(
-                f"iteration {it.number} is missing consumer {exc.args[0]!r}"
-            ) from exc
+        pcts = np.array([name_to_pct.get(name, 0.0) for name in consumer_names], dtype=np.float64)
 
-        # Production available to this iteration: a fraction of the injection
-        # plus (for iteration > 0) the surplus carried forward from the previous.
-        if prev_surplus_series is None or prev_residual_matrix is None:
-            va_series = production * it.energy_allocated_percentage
-            consumption_matrix = C
-        else:
-            va_series = production * it.energy_allocated_percentage + prev_surplus_series
-            consumption_matrix = prev_residual_matrix
+        # Production available to this iteration: its fraction of the injection
+        # plus the surplus of the previous one. Rounding (require_computable
+        # accepts 100.1 %) never hands out more than there is.
+        share = max(min(it.energy_allocated_percentage, 1.0 - released), 0.0)
+        released += share
+        va_series = production * share + carried_series
 
         # Per-consumer allocation multiplier: the fixed fraction for FIXED
-        # consumers, the prorata weight (per timestep) for PRORATA consumers.
-        fixed_mask = pcts > -1
-        multiplier = np.where(fixed_mask[:, None], pcts[:, None], prorata_weights)  # (n, T)
+        # consumers, the weight at each timestep for PRORATA consumers.
+        prorata_mask = np.array([is_prorata(pct) for pct in pcts])
+        fixed = np.where(prorata_mask, 0.0, np.maximum(pcts, 0.0))
+        fixed /= max(1.0, float(fixed.sum()))
+        multiplier = np.broadcast_to(fixed[:, None], C.shape)
+        if prorata_mask.any():
+            measured = consumption_matrix if method is CalculationMethod.PRORATA_ON_REMAINING else C
+            weights = _safe_divide(measured, measured.sum(axis=0)[None, :])  # (n, T)
+            multiplier = np.where(prorata_mask[:, None], weights, multiplier)
         allocated_matrix = va_series[None, :] * multiplier  # (n, T)
 
         residual_matrix = _relu(consumption_matrix - allocated_matrix)
@@ -124,7 +124,8 @@ def run_simulation(
         consumption_series = consumption_matrix.sum(axis=0)
         consumed_series = consumed_matrix.sum(axis=0)
         residual_series = residual_matrix.sum(axis=0)
-        surplus_series = surplus_matrix.sum(axis=0)
+        # Not the consumers' own surpluses alone: what no share covers is left too.
+        surplus_series = np.maximum(va_series - consumed_series, 0.0)
 
         energy_allocated_total = float(va_series.sum())
         consumed_total = float(consumed_series.sum())
@@ -186,18 +187,20 @@ def run_simulation(
             )
         )
 
-        prev_residual_matrix = residual_matrix
-        prev_surplus_series = surplus_series
+        consumption_matrix = residual_matrix
+        carried_series = surplus_series
 
     # Key-level roll-ups (headline metrics):
-    #   consumption / available production come from the first iteration;
-    #   self-consumption is summed across the cascade; the final surplus and
-    #   residual (unmet demand) are taken from the last iteration.
+    #   consumption comes from the first iteration, production is the whole
+    #   injection; self-consumption is summed across the cascade; the residual
+    #   (unmet demand) is the last iteration's; everything not consumed is
+    #   surplus, the part of the injection no iteration hands out included: it
+    #   all goes back to the producers.
     first = iteration_results[0]
     last = iteration_results[-1]
     consumed_total_all = float(sum(it.energy_allocated_consumed_total for it in iteration_results))
     consumption_total_key = first.consumption_total
-    energy_allocated_total_key = first.energy_allocated_total
+    energy_allocated_total_key = float(production.sum())
     self_sufficiency_total_key = (
         consumed_total_all / consumption_total_key if consumption_total_key else 0.0
     )
@@ -212,7 +215,7 @@ def run_simulation(
         energy_allocated_total=energy_allocated_total_key,
         energy_allocated_consumed_total=consumed_total_all,
         residual_volume_total=last.residual_volume_total,
-        surplus_total=last.surplus_total,
+        surplus_total=max(energy_allocated_total_key - consumed_total_all, 0.0),
         self_sufficiency_rate_total=self_sufficiency_total_key,
         sharing_rate_total=sharing_total_key,
         iterations=iteration_results,

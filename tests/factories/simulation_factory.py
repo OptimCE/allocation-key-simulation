@@ -53,7 +53,7 @@ async def create_crm_key(
     description: str = "a key",
     iterations: int = 1,
     consumers_per_iteration: int = 2,
-    energy_allocated_percentage: float = 0.5,
+    energy_allocated_percentage: float | None = None,
     consumer_names: list[str] | None = None,
 ) -> AllocationKeyModel:
     """Seed a CRM allocation_key tree (consumer names stable across iterations).
@@ -64,15 +64,19 @@ async def create_crm_key(
     ``consumer_names`` overrides the default ``C0``/``C1`` labels. CRM-sourced
     runs need them to be meter EANs, since that is the (unenforced) convention
     the platform matches ``consumer.name`` against.
+
+    The first iteration hands out the whole injection, the others what is left. Equal
+    shares, unless ``energy_allocated_percentage`` says otherwise.
     """
     names = consumer_names or [f"C{j}" for j in range(consumers_per_iteration)]
+    share = 1 / len(names) if energy_allocated_percentage is None else energy_allocated_percentage
     key = AllocationKeyModel(name=name, description=description, id_community=id_community)
     session.add(key)
     await session.flush()
     for i in range(iterations):
         iteration = IterationModel(
             number=i,
-            energy_allocated_percentage=1.0,
+            energy_allocated_percentage=1.0 if i == 0 else 0.0,
             id_key=key.id,
             id_community=id_community,
         )
@@ -82,7 +86,7 @@ async def create_crm_key(
             session.add(
                 ConsumerModel(
                     name=consumer_name,
-                    energy_allocated_percentage=energy_allocated_percentage,
+                    energy_allocated_percentage=share,
                     id_iteration=iteration.id,
                     id_community=id_community,
                 )

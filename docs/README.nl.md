@@ -54,7 +54,8 @@ Een uitvoering doorloopt het systeem als volgt:
 2. De API uploadt het bestand naar de objectopslag, schrijft een
    `PENDING`-uitvoering en publiceert een `optimce.simulation.run`-gebeurtenis.
 3. De worker neemt de taak op, koppelt de kolommen van het bestand aan de
-   verbruikers van de sleutel op naam, en voert de solver
+   verbruikers van de sleutel (op naam of via de meegestuurde kolomkoppeling, zie
+   [Bestandsformaat](#bestandsformaat)), en voert de solver
    (`simulation/compute.py`, een pure functie) uit buiten de event-loop. Elke
    cel van die kolommen en van de injectiekolom moet een getal bevatten: een lege
    cel laat de uitvoering mislukken (`parse_failed`, met de kolom en de eerste
@@ -62,6 +63,29 @@ Een uitvoering doorloopt het systeem als volgt:
 4. De scalaire totalen worden naar de lokale database geschreven; de reeks per
    tijdstap wordt als JSON-object geüpload. De uitvoering wordt gemarkeerd als
    `SUCCESS` (of `FAILED`).
+
+### Hoe een sleutel wordt berekend
+
+Bij elke tijdstap, iteratie per iteratie:
+
+- Een iteratie verdeelt haar percentage van de totale injectie, plus alles wat de
+  vorige overlieten. Een gelijk of vast aandeel is daar een fractie van; `-1` staat
+  voor pro rata, een aandeel evenredig met het verbruik van de deelnemer bij die
+  tijdstap.
+- Niemand krijgt meer dan hij verbruikt. Wat niet wordt verbruikt, gaat naar de
+  volgende iteratie, en wat na de laatste overblijft, is het overschot.
+- Vanaf de tweede iteratie wordt het pro rata berekend op wat elke deelnemer nog
+  moet verbruiken. Een regulator kan anders beslissen, of geen regels hebben: de
+  worker leest `calculation` in het gedeelde bestand `reference/key-rules.json`
+  (`KEY_RULES_CONFIG_PATH`) en bewaart de methode bij het resultaat
+  (`calculation_method`). Een regulator die niet in het bestand staat, behoudt de
+  vroegere methode, op het initiële verbruik.
+- Een deelnemer die in een iteratie ontbreekt, krijgt daar niets.
+- Het deelpercentage en het overschot van een sleutel gelden voor de hele injectie.
+
+Een sleutel die meer verdeelt dan er is, of die in één iteratie vaste aandelen en pro
+rata mengt, heeft geen zinvol resultaat: hij wordt geweigerd met fout 2125. Deze
+service zegt niet of een sleutel **standaard** is: crm-backend beoordeelt dat.
 
 ## Repositorystructuur
 
@@ -87,7 +111,7 @@ Alle eindpunten vereisen authenticatie en een actief gemeenschapsabonnement (zie
 | `GET` | `/` | Simulaties (gepagineerd) met hun status opsommen |
 | `GET` | `/{id}` | Eén simulatie met haar scalaire resultaatboom ophalen |
 | `GET` | `/{id}/timeseries` | De resultaatreeks per tijdstap ophalen; `?max_points=N` voor een grafiek (de eigen reeksen van elke iteratie, bemonsterd) |
-| `POST` | `/` | Een simulatie starten (`multipart/form-data`: `file`, `name`, `id_key`, `injection_name`) |
+| `POST` | `/` | Een simulatie starten (`multipart/form-data`: `file`, `name`, `id_key`, `injection_name` of `column_mapping`) |
 | `DELETE` | `/{id}` | Een simulatie en de opgeslagen resultaten verwijderen |
 
 Health-eindpunten worden aangeboden onder `/health`:
@@ -109,6 +133,97 @@ authenticeren een [KrakenD](https://www.krakend.io/)-gateway en
 identiteitsheaders toe (`x-user-id`, `x-community-id`, `x-user-role`,
 `x-user-orgs`). Toegang tot de simulatiefunctie is afhankelijk van een actief
 gemeenschapsabonnement.
+
+## Bestandsformaat
+
+`POST /` aanvaardt een CSV (`.csv`) of een Excel-werkmap (`.xlsx`, het eerste
+blad) van hoogstens 50 MB: één rij met kolomkoppen, dan één rij per tijdstap, de
+oudste eerst. Elke kolom bevat de energie van één reeks, in **kWh per
+tijdstap**.
+
+- **Opmaak van een CSV.** Het scheidingsteken (komma, puntkomma of tab) en het
+  decimaalteken (punt of komma) worden herkend. De tekst is UTF-8, met of zonder
+  BOM, of anders Windows-1252. Boven de kolomkoppen is een regel die met `#`
+  begint commentaar als de andere velden leeg zijn; `#id;Alice;Bob` is een regel
+  met kolomkoppen.
+- **Datums.** Een eerste kolom met de naam `timestamp`, `date`, `datetime`,
+  `horodatage`, `date/heure` of `datum`, of waarvan de cellen vooral datums
+  zijn, geeft het tijdstip van elke rij. Ze wordt nooit als gegeven gelezen en
+  de dienst gebruikt ze niet: de volgorde van de rijen telt.
+- **Waarden.** Elke cel van de gebruikte kolommen moet een getal bevatten. Een
+  lege cel of tekst laat de simulatie mislukken; schrijf `0` waar er niets is.
+- **Dubbelzinnige getallen.** `1.234` wordt net als `1,234` als een decimaal
+  getal gelezen. Maar schrijft het bestand zijn decimalen met het andere teken
+  (ergens `0,5`), dan kan het evengoed 1234 zijn: het wordt geweigerd
+  (`FILE_NON_NUMERIC_VALUE`) in plaats van geraden.
+
+Welke kolom wat bevat, wordt op een van deze twee manieren aangegeven.
+
+### Via de kolomnamen
+
+Het bestand heeft voor elke deelnemer van de sleutel een kolom met exact zijn
+naam, en `injection_name` noemt de ene kolom met de gedeelde productie. Andere
+kolommen worden genegeerd.
+
+```text
+Date;Alice;Bob;Production
+01/03/2025 00:00;0,125;0;1,5
+01/03/2025 00:15;0,130;0,040;1,2
+```
+
+### Met een kolomkoppeling
+
+`column_mapping`, een JSON-tekst, geeft het in de plaats daarvan aan, wat de
+kolomkoppen ook zijn. `injection_name` is dan niet nodig en wordt genegeerd.
+
+```json
+{
+  "consumers": {
+    "Alice": "consumption:541448200000000001",
+    "Bob": "consumption:541448200000000002"
+  },
+  "injection": ["injection:541448200000000003"]
+}
+```
+
+- `consumers`: de kolom van het bestand voor elke deelnemer, volgens zijn naam
+  in de sleutel. Elke deelnemer van de sleutel moet erin staan (anders fout
+  2123).
+- `injection`: een of meer kolommen, die rij per rij worden opgeteld tot de
+  gedeelde productie.
+- Een kolom kan maar één keer gebruikt worden (fout 2122).
+
+### Het canonieke bestand
+
+Het CRM zet de bestanden van de netbeheerders (RESA, ORES) en algemene tabellen
+om naar één formaat, met `POST /sharing_operations/consumptions/normalize`. Het
+wordt ongewijzigd gelezen, met een kolomkoppeling:
+
+```text
+#optimce-consumption-v1;format=ores;restored_cells=0
+timestamp,consumption:541448200000000001,consumption:541448200000000002,injection:541448200000000003
+2025-03-01T00:00:00Z,0.125,0.000,1.5
+2025-03-01T00:15:00Z,0.130,0.040,1.2
+```
+
+Eén regel met `#`, de kolomkoppen, dan één rij per kwartier. `timestamp` is het
+begin van het kwartier, in UTC; het is leeg wanneer de bron geen datums had. De
+kolommen zijn `consumption:<EAN>` (wat een meter afneemt), `injection:<EAN>`
+(wat hij injecteert) en `series:<label>` (een kolom van een algemene tabel).
+
+### Wanneer het bestand niet bruikbaar is
+
+De simulatie eindigt als `FAILED`. `GET /{id}` geeft dan `error_code` en
+`error_params`, die de webapp vertaalt, naast de technische `error_message`:
+
+| `error_code` | Betekenis | `error_params` |
+|---|---|---|
+| `FILE_UNSUPPORTED_FORMAT` | Noch `.csv`, noch `.xlsx`; ook geen oude `.xls` |  |
+| `FILE_EMPTY` | Geen kolomkoppen, of geen rij eronder |  |
+| `FILE_INJECTION_COLUMN_NOT_FOUND` | Een productiekolom staat niet in het bestand | `columns` |
+| `FILE_CONSUMER_COLUMNS_MISSING` | Een deelnemer heeft geen kolom in het bestand, of (`consumers`) in de koppeling, als de sleutel na de aanvraag veranderde | `columns`, `consumers` |
+| `FILE_NON_NUMERIC_VALUE` | Een cel is leeg of geen getal | `column`, `row` (1 = eerste gegevensrij) |
+| `FILE_UNREADABLE` | Al het andere, bijvoorbeeld een beschadigde werkmap |  |
 
 ## Aan de slag
 
@@ -162,6 +277,8 @@ variabele. De belangrijkste groepen zijn:
 - **CRM-database** (`CRM_DATABASE_URL`, `CRM_DB_*`-poolinstellingen)
 - **Lokale database** (`LOCAL_DATABASE_URL`, `LOCAL_DB_*`-poolinstellingen)
 - **Berichtenverkeer** (`NATS_URL`)
+- **Sleutelregels** (`KEY_RULES_CONFIG_PATH`, het gedeelde bestand
+  `reference/key-rules.json`; vereist voor de worker in een container)
 - **Objectopslag** (`STORAGE_ENDPOINT`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`,
   `STORAGE_SECRET_KEY`, `STORAGE_REGION`)
 - **CORS** (`ALLOW_ORIGIN`)

@@ -25,6 +25,7 @@ would not fit in this process.
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from sqlalchemy import update
 
@@ -33,7 +34,7 @@ from core import storage
 from core.audit_log import AuditActions, AuditLogInput, AuditLogService
 from core.database.database import AsyncSessionCRMFactory, AsyncSessionLocalFactory
 from core.realtime import CommunityAudience, Tier, emit
-from shared.const import SimulationStatus
+from shared.const import CalculationMethod, FileErrorCode, SimulationStatus
 from shared.models.local_models import (
     SimulationConsumerResultModel,
     SimulationIterationResultModel,
@@ -97,13 +98,15 @@ def _build_key_result(
     )
 
 
-async def save_success(simulation_id: int, result: KeySimResult, timeseries_path: str) -> None:
+async def save_success(
+    simulation_id: int, result: KeySimResult, timeseries_path: str, method: CalculationMethod
+) -> None:
     """Persist a successful run: claim the row, write the tree + time-series.
 
     ``result`` carries the totals; its per-timestep series may be empty
     (``worker.timeseries.without_series``). ``timeseries_path`` is the file
     holding those series as JSON, streamed to storage as is. The caller deletes
-    it.
+    it. ``method`` is what the prorata was computed on.
 
     Order: claim (UPDATE ... WHERE status=PENDING) → build tree → upload the
     time-series object → commit. The upload happens inside the transaction so a
@@ -131,6 +134,7 @@ async def save_success(simulation_id: int, result: KeySimResult, timeseries_path
                 status=SimulationStatus.SUCCESS,
                 error_message=None,
                 result_storage_key=result_storage_key,
+                calculation_method=method,
             )
         )
         if claim.rowcount == 0:
@@ -177,8 +181,18 @@ async def save_success(simulation_id: int, result: KeySimResult, timeseries_path
     )
 
 
-async def save_failure(simulation_id: int, error_message: str) -> None:
-    """Mark a simulation FAILED with the given message (idempotent)."""
+async def save_failure(
+    simulation_id: int,
+    error_message: str,
+    *,
+    error_code: FileErrorCode | None = None,
+    error_params: dict[str, Any] | None = None,
+) -> None:
+    """Mark a simulation FAILED with the given message (idempotent).
+
+    ``error_code`` and ``error_params`` come with it when the uploaded file is
+    what failed: the web app translates those, the message is technical.
+    """
     async with AsyncSessionLocalFactory() as session:
         simulation = await session.get(SimulationModel, simulation_id)
         if simulation is None:
@@ -194,6 +208,8 @@ async def save_failure(simulation_id: int, error_message: str) -> None:
             .values(
                 status=SimulationStatus.FAILED,
                 error_message=error_message[:_ERROR_MESSAGE_MAX_LEN],
+                error_code=error_code,
+                error_params=error_params,
             )
         )
         if claim.rowcount == 0:
